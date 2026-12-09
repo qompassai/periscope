@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+title: "periscope"
+abstract: "MCP server that brokers into a Neovim instance running the user's own config, exposing its LSP clients, formatter/linter registries, DAP setup, and more as MCP tools."
+authors:
+  - name: "Qompass AI"
+version: 0.1.1
+date-released: 2026-12-08
+repository-code: "https://github.com/Qompass/periscope"
+license: Apache-2.0
