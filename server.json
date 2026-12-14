@@ -21,6 +21,9 @@
   ],
   "_meta": {
     "io.modelcontextprotocol.registry/publisher-provided": {
+      "ai.qompass/periscope": {
+        "agentCard": ".well-known/agent-card.json"
+      },
       "ai.qompass/identity": {
         "publisher": "Qompass AI",
         "about": "https://qompass.ai/about",
