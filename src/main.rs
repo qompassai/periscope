@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 //! Periscope entry point.
 //!
-//! Usage: `periscope [--workspace DIR] [--attach SOCK] [--nvim-bin PATH]`
+//! Usage: `periscope [--config FILE] [--workspace DIR] [--attach SOCK] [--nvim-bin PATH]`
+//!
+//! Settings resolve flag > XDG config file (see
+//! [`periscope::config`]) > compiled-in default.
 //!
 //! Speaks MCP on stdio. All diagnostics go to stderr; stdout carries
 //! protocol traffic only. Configuration errors (a missing workspace)
@@ -22,23 +25,21 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use periscope::broker::BrokerConfig;
+use periscope::config::Config;
 use periscope::guard;
 use periscope::server::PeriscopeServer;
 use rmcp::ServiceExt;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use tokio::sync::Mutex;
 
-/// Duplex buffer between the era guard and the SDK service. Request
-/// lines can reach the 4 MiB line bound; the SDK consumes
-/// incrementally, so this only needs to cover response bursts.
-const DUPLEX_BUFFER_BYTES: usize = 1024 * 1024;
-
 fn main() -> ExitCode {
-    let config = match parse_args() {
-        Ok(config) => config,
+    let (config, file) = match parse_args() {
+        Ok(pair) => pair,
         Err(message) => {
             eprintln!("periscope: {message}");
-            eprintln!("usage: periscope [--workspace DIR] [--attach SOCK] [--nvim-bin PATH]");
+            eprintln!(
+                "usage: periscope [--config FILE] [--workspace DIR] [--attach SOCK] [--nvim-bin PATH]"
+            );
             return ExitCode::from(2);
         }
     };
@@ -52,7 +53,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(config)) {
+    match runtime.block_on(run(config, file.duplex_buffer_bytes)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("periscope: serve loop ended: {error}");
@@ -66,8 +67,8 @@ fn main() -> ExitCode {
 /// back to stdout through the same lock the guard writes with. When
 /// the serve ends (stdin EOF), the broker is shut down — the
 /// baseline front end's exit contract.
-async fn run(config: BrokerConfig) -> std::io::Result<()> {
-    let (client_side, server_side) = tokio::io::duplex(DUPLEX_BUFFER_BYTES);
+async fn run(config: BrokerConfig, duplex_buffer_bytes: usize) -> std::io::Result<()> {
+    let (client_side, server_side) = tokio::io::duplex(duplex_buffer_bytes);
     let (server_read, server_write) = tokio::io::split(server_side);
     let (client_read, client_write) = tokio::io::split(client_side);
     let stdout: guard::SharedStdout = Arc::new(Mutex::new(tokio::io::stdout()));
@@ -117,12 +118,35 @@ async fn run(config: BrokerConfig) -> std::io::Result<()> {
     guard_result.and(serve_result)
 }
 
-/// Parse the (deliberately tiny) CLI into a broker configuration.
-fn parse_args() -> Result<BrokerConfig, String> {
+/// Parse the (deliberately tiny) CLI into a broker configuration
+/// over the XDG config file's values: each `--flag` overrides the
+/// file's key, which overrides the compiled-in default. The
+/// `--config` flag (or `$PERISCOPE_CONFIG`) names the file.
+fn parse_args() -> Result<(BrokerConfig, Config), String> {
     let mut workspace: Option<PathBuf> = None;
     let mut attach_socket: Option<PathBuf> = None;
-    let mut nvim_bin: PathBuf = PathBuf::from("nvim");
-    let mut args = std::env::args().skip(1);
+    let mut nvim_bin: Option<PathBuf> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut raw: Vec<String> = std::env::args().skip(1).collect();
+    // First pass: extract --config so the file can be loaded
+    // before the remaining flags are resolved over it.
+    let mut index = 0;
+    while index < raw.len() {
+        if raw[index] == "--config" {
+            let Some(value) = raw.get(index + 1) else {
+                return Err("--config requires a value".to_string());
+            };
+            config_path = Some(PathBuf::from(value));
+            raw.drain(index..=index + 1);
+        } else if let Some(value) = raw[index].strip_prefix("--config=") {
+            config_path = Some(PathBuf::from(value.to_string()));
+            raw.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+    let file = Config::load(&config_path.unwrap_or_else(periscope::config::default_config_path))?;
+    let mut args = raw.into_iter();
     while let Some(arg) = args.next() {
         let mut take_value = |flag: &str| -> Result<String, String> {
             args.next()
@@ -133,14 +157,14 @@ fn parse_args() -> Result<BrokerConfig, String> {
             "--attach" => {
                 attach_socket = Some(PathBuf::from(take_value("--attach")?));
             }
-            "--nvim-bin" => nvim_bin = PathBuf::from(take_value("--nvim-bin")?),
+            "--nvim-bin" => nvim_bin = Some(PathBuf::from(take_value("--nvim-bin")?)),
             "--help" | "-h" => {
                 return Err("periscope speaks MCP on stdio; it has no interactive mode".to_string());
             }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    let workspace = match workspace {
+    let workspace = match workspace.or(file.workspace.clone()) {
         Some(path) => path,
         None => std::env::current_dir()
             .map_err(|error| format!("cannot determine the working directory: {error}"))?,
@@ -153,9 +177,14 @@ fn parse_args() -> Result<BrokerConfig, String> {
             workspace.display()
         ));
     }
-    Ok(BrokerConfig {
-        attach_socket,
-        nvim_bin,
-        workspace,
-    })
+    Ok((
+        BrokerConfig {
+            attach_socket: attach_socket.or(file.attach_socket.clone()),
+            nvim_bin: nvim_bin
+                .or(file.nvim_bin.clone())
+                .unwrap_or_else(|| PathBuf::from(periscope::config::DEFAULT_NVIM_BIN)),
+            workspace,
+        },
+        file,
+    ))
 }

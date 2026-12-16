@@ -14,6 +14,7 @@
 pub mod attention;
 pub mod broker;
 pub mod codec;
+pub mod config;
 pub mod error;
 pub mod guard;
 pub mod lua;
