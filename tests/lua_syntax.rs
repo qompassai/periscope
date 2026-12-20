@@ -53,3 +53,26 @@ fn all_snippets_parse_as_lua() {
         );
     }
 }
+
+#[test]
+fn vendored_sprite_bridge_parses_as_lua() {
+    let Some(luac) = locate_luac() else {
+        eprintln!("lua_syntax: no luac available, skipping (mandatory on primo)");
+        return;
+    };
+    // The bridge is a whole vendored file, not a snippet: it ships
+    // in the repo and is loaded into the editor verbatim, so it
+    // passes the same parse gate in place.
+    let bridge = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lua/sprite_surface.lua");
+    let output = Command::new(&luac)
+        .arg("-p")
+        .arg(&bridge)
+        .output()
+        .expect("run luac");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success(),
+        "vendored bridge {} failed to parse: {stderr}",
+        bridge.display()
+    );
+}

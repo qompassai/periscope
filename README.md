@@ -49,6 +49,18 @@ for phlow's anti-spoofing check. If phlow cannot be spawned or a
 forwarded call fails, the error surfaces in-band — there is no
 fallback to a local board.
 
+Four `sprite_*` tools display sprites in the brokered editor's own
+terminal — joint attention made visual. The terminal protocol lives
+in the sprite-surface driver, which ships in this repo as a sidecar
+binary (`sprite-surface`, installed beside the broker) and keeps its
+own CLI for hand use; its Neovim bridge is vendored at
+`lua/sprite_surface.lua` and loaded on demand as tool payload, never
+written into your config. `sprite_probe` and `sprite_state` are
+read-only; `sprite_show` and `sprite_stop` are execution-class (they
+spawn the driver and write image placements to the terminal). The
+family is attach-mode only: in an editor with no attached UI it
+refuses by name and writes zero bytes.
+
 | Tool | What it returns |
 | --- | --- |
 | `attention_alignment` | Alignment between your published focus and a partner agent's, measured only inside one saliency snapshot frame (Jaccard overlap, shared targets, shared top); refused across frames |
@@ -67,6 +79,10 @@ fallback to a local board.
 | `list_servers` | LSP servers configured in the tree, plus servers attached to any open buffer |
 | `run_format` | Format a file with the config's formatter pipeline (`require('formatters')`); optional explicit formatter names and LSP mode (`fallback` / `never` / `only`); returns status, `changed`, the steps that ran, and the formatted text |
 | `run_lint` | Lint a file with the config's linter runner (`require('linters')`); optional explicit linter names, otherwise the filetype's configured set; returns per-linter status, exit code, and diagnostics (each naming its linter in `source`) |
+| `sprite_probe` | Read-only: the terminal's measured kitty graphics capability matrix (support + `e=` feature queries + mode-2026), probed through the sprite bridge; `probed: false` means unmeasured, not incapable |
+| `sprite_show` | Execution-class: start the sprite-surface driver on a sprite-clip/2 document (float anchor) or show a still PNG; spawns the driver and writes placements to the editor's terminal; returns the settled session state |
+| `sprite_state` | Read-only: the sprite session's state — driver running, mode, socket, still displayed, and the driver log tail |
+| `sprite_stop` | Execution-class: stop the driver and tear down the anchor float and any still; deletes target this session's own images only |
 
 Positions are 0-based; `character` counts UTF-16 code units (the LSP
 convention). LSP request tools poll inside the editor while servers

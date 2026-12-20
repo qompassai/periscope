@@ -10,6 +10,13 @@
 //! config's exact servers, settings, formatter and linter registries,
 //! and debug setup. Slice 1 is read-only: status, registry listings,
 //! diagnostics, hover, definition, references, and document symbols.
+//!
+//! The sprite family (`sprite_probe`, `sprite_show`, `sprite_state`,
+//! `sprite_stop`) brokers sprite display in the editor's own
+//! terminal, through the sprite-surface driver folded into this repo
+//! as a sidecar binary and its bridge vendored as tool payload. It
+//! is attach-mode only: where no UI is attached it refuses by name
+//! and writes zero bytes.
 
 pub mod attention;
 pub mod broker;
@@ -20,4 +27,5 @@ pub mod guard;
 pub mod lua;
 pub mod phlow_board;
 pub mod server;
+pub mod sprite;
 pub mod tools;

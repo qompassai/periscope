@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0 — 2026-12-19 (development register; not a registry republication)
+
+- Tool surface 16 → 20: the sprite family (`sprite_probe`, `sprite_show`, `sprite_state`, `sprite_stop`) folds sprite-surface into periscope under the fold determination (hatch record `sprite-surface-mcp-home-20261219/DETERMINATION.md`). The sprite-surface driver ships in this repo as a sidecar binary (`src/bin/sprite-surface.rs`, installed beside the broker) with its own CLI intact; its Neovim bridge is vendored at `lua/sprite_surface.lua` as tool payload, never written into the user's config. The family is attach-mode only and refuses by name, writing zero bytes, where no UI is attached. `sprite_show`/`sprite_stop` are execution-class and the family carries its annotation hints from birth; the baseline's sixteen tools are unchanged on the wire.
+- Version surfaces move together: package, `server.json` (both fields), and the agent card advance to 0.2.0; the card gains a `sprite-display` skill entry. The walk spec from sprite-surface becomes a test fixture (`tests/fixtures/sprite-surface/`, freeze `6dd149ad…`).
+
 ## 1.1.1 — 2026-11-27
 
 - crates.io README fix: the 1.1.0 publish's registry metadata carried the README filename instead of its content, so crates.io rendered the literal text "README.md" and the MCP Registry ownership check could not find the `mcp-name:` marker. This patch re-publishes with the README content carried correctly. No code or tool-surface change.

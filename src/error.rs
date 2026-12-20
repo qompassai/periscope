@@ -16,6 +16,11 @@ pub enum Error {
     BrokerRpc(String),
     /// Caller supplied invalid input (missing file, bad position, ...).
     InvalidInput(String),
+    /// The surface refused the call by name — an abstention, not a
+    /// failure (a headless editor has no terminal to display in; a
+    /// missing driver binary is an environment refusal). The payload
+    /// carries the refusal's own name and wording.
+    Refused(String),
     /// A bounded wait expired. Carries the operation name and the budget.
     Timeout {
         operation: &'static str,
@@ -35,6 +40,7 @@ impl fmt::Display for Error {
             Error::BrokerClosed => write!(f, "neovim broker connection closed"),
             Error::BrokerRpc(message) => write!(f, "neovim error: {message}"),
             Error::InvalidInput(message) => write!(f, "invalid input: {message}"),
+            Error::Refused(message) => write!(f, "refused: {message}"),
             Error::Timeout {
                 operation,
                 budget_ms,

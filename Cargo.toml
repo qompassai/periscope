@@ -16,6 +16,16 @@ path = "src/lib.rs"
 name = "periscope"
 path = "src/main.rs"
 
+# The sprite-surface driver, folded in as a sidecar binary
+# (2026-12-19): installed beside the broker (the install layout is
+# /opt/periscope/bin/sprite-surface) and driven by the sprite
+# family's bridge over its line-socket contract. It keeps its own
+# CLI for hand use. The file itself carries its fold provenance and
+# its original MIT terms; the rest of the package is Apache-2.0.
+[[bin]]
+name = "sprite-surface"
+path = "src/bin/sprite-surface.rs"
+
 [dependencies]
 # WS2 (D-113): framing moves to the official Rust MCP SDK, modern era
 # only (2026-07-28). The version pin is the fleet pin — one rmcp

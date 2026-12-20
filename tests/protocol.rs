@@ -254,6 +254,10 @@ async fn tools_list_is_complete_and_sorted() {
             "list_servers",
             "run_format",
             "run_lint",
+            "sprite_probe",
+            "sprite_show",
+            "sprite_state",
+            "sprite_stop",
         ]
     );
     for tool in tools {
@@ -264,6 +268,27 @@ async fn tools_list_is_complete_and_sorted() {
         );
         assert!(tool["description"].is_string());
     }
+    // The sprite family carries its annotation hints from birth;
+    // the baseline's sixteen predate the hints and carry none.
+    let by_name = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == json!(name))
+            .unwrap_or_else(|| panic!("tool {name} listed"))
+    };
+    assert_eq!(
+        by_name("sprite_probe")["annotations"]["readOnlyHint"],
+        json!(true)
+    );
+    assert_eq!(
+        by_name("sprite_show")["annotations"]["readOnlyHint"],
+        json!(false)
+    );
+    assert_eq!(
+        by_name("sprite_stop")["annotations"]["destructiveHint"],
+        json!(true)
+    );
+    assert!(by_name("run_lint")["annotations"].is_null());
     client.finish().await;
 }
 
@@ -444,6 +469,56 @@ async fn run_tools_round_trip_against_fake_editor() {
             response["result"]["isError"],
             json!(false),
             "{name} against the fake editor: {response}"
+        );
+    }
+    client.finish().await;
+}
+
+#[tokio::test]
+async fn sprite_tools_reject_bad_arguments_before_any_editor_work() {
+    let socket = temp_socket("protocol-sprite-validation");
+    spawn_fake_editor(socket.clone(), Behavior::Normal);
+    let mut client = spawn_server(&attach_args(&socket)).await;
+    client.discover(1).await;
+    // Argument validation for the sprite family happens in the
+    // server, before any Lua runs: a call that got past validation
+    // would return the fake editor's echo payload instead.
+    let still = std::env::temp_dir().join("periscope-protocol-still.png");
+    std::fs::write(&still, b"not really a png\n").expect("write still file");
+    let cases: Vec<(u64, JsonValue, &str)> = vec![
+        (4, json!({}), "spec"),
+        (
+            5,
+            json!({"spec": "/nonexistent/walk.sprite-clip.json"}),
+            "spec",
+        ),
+        (6, json!({"spec": "/tmp", "mode": "float"}), "regular file"),
+        (
+            7,
+            json!({"spec": "/etc/hostname", "mode": "sideways"}),
+            "mode",
+        ),
+        (
+            8,
+            json!({"spec": still.to_string_lossy(), "mode": "placeholder"}),
+            "mode",
+        ),
+    ];
+    for (id, arguments, needle) in cases {
+        let response = client.call(id, "sprite_show", arguments).await;
+        assert_eq!(
+            response["result"]["isError"],
+            json!(true),
+            "case id {id}: {response}"
+        );
+        let text = tool_text(&response);
+        assert!(
+            text.contains(needle),
+            "case id {id} should mention {needle:?}, got: {text}"
+        );
+        assert!(
+            !text.contains("echo"),
+            "case id {id} reached the editor: {text}"
         );
     }
     client.finish().await;

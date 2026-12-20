@@ -1,6 +1,6 @@
 //! The rmcp server: tool surface and handler dispatch.
 //!
-//! Domain logic does not move in the WS2 migration — the sixteen
+//! Domain logic does not move in the WS2 migration — the twenty
 //! tool handlers are the hand-rolled server's, reached through the
 //! same dispatch the baseline's front end ran (see the retired
 //! `mcp.rs` contract, now carried here): attention tools are served
@@ -42,7 +42,7 @@ use std::sync::Arc;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     InitializeResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities,
-    Tool,
+    Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
@@ -73,9 +73,27 @@ fn tool_definitions() -> Vec<Tool> {
                 .as_object()
                 .expect("input schema is an object")
                 .clone();
-            Tool::new(name, description, schema)
+            let mut tool = Tool::new(name, description, schema);
+            tool.annotations = tool_annotations(entry);
+            tool
         })
         .collect()
+}
+
+/// One tool's annotation hints, when its definition carries them.
+/// The sprite family declares its class from birth (read-only probe
+/// and state; execution-class show and stop); the baseline's sixteen
+/// predate the hints and keep the wire shape they shipped with.
+fn tool_annotations(entry: &Value) -> Option<ToolAnnotations> {
+    let annotations = entry.get("annotations")?;
+    let hint = |key: &str| annotations.get(key).and_then(Value::as_bool);
+    // ToolAnnotations is #[non_exhaustive]: build it by assignment.
+    let mut hints = ToolAnnotations::default();
+    hints.read_only_hint = hint("readOnlyHint");
+    hints.destructive_hint = hint("destructiveHint");
+    hints.idempotent_hint = hint("idempotentHint");
+    hints.open_world_hint = hint("openWorldHint");
+    Some(hints)
 }
 
 fn text_result(text: String, is_error: bool) -> CallToolResult {
@@ -260,9 +278,43 @@ mod tests {
             .map(|entry| entry["name"].as_str().expect("name").to_string())
             .collect();
         assert_eq!(served, baseline);
-        assert_eq!(served.len(), 16);
+        assert_eq!(served.len(), 20);
         assert_eq!(served[0], "attention_alignment");
         assert_eq!(served[15], "run_lint");
+        assert_eq!(served[16], "sprite_probe");
+        assert_eq!(served[19], "sprite_stop");
+    }
+
+    #[test]
+    fn sprite_tools_carry_their_annotations_from_birth() {
+        let served = tool_definitions();
+        let by_name = |name: &str| {
+            served
+                .iter()
+                .find(|tool| tool.name.as_ref() == name)
+                .expect("tool exists")
+        };
+        let probe = by_name("sprite_probe")
+            .annotations
+            .as_ref()
+            .expect("probe annotations");
+        assert_eq!(probe.read_only_hint, Some(true));
+        assert_eq!(probe.idempotent_hint, Some(true));
+        let show = by_name("sprite_show")
+            .annotations
+            .as_ref()
+            .expect("show annotations");
+        assert_eq!(show.read_only_hint, Some(false));
+        assert_eq!(show.destructive_hint, Some(false));
+        let stop = by_name("sprite_stop")
+            .annotations
+            .as_ref()
+            .expect("stop annotations");
+        assert_eq!(stop.destructive_hint, Some(true));
+        assert_eq!(stop.idempotent_hint, Some(true));
+        // The baseline's sixteen predate the hints and are unchanged.
+        assert!(by_name("run_lint").annotations.is_none());
+        assert!(by_name("attention_publish").annotations.is_none());
     }
 
     #[test]

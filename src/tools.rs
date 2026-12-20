@@ -11,12 +11,20 @@
 //!
 //! All path arguments are validated before any Lua runs: the target
 //! must exist, be a regular file, and be valid UTF-8.
+//!
+//! The `sprite_*` tools are the sprite family (see `sprite.rs`):
+//! attach-mode display of sprite clips and stills in the editor's
+//! own terminal, through the folded sprite-surface driver and its
+//! vendored bridge. `sprite_probe` and `sprite_state` are read-only;
+//! `sprite_show` and `sprite_stop` are execution-class and carry
+//! their annotation hints from birth.
 
 use serde_json::{Value as JsonValue, json};
 
 use crate::broker::{BrokerMode, NvimBroker};
 use crate::error::{Error, Result};
 use crate::lua;
+use crate::sprite;
 
 /// Budget for a language server to attach and initialize.
 const ATTACH_BUDGET_MS: u64 = 20_000;
@@ -214,6 +222,43 @@ pub fn definitions() -> JsonValue {
                 },
                 "required": ["path"], "additionalProperties": false
             }
+        },
+        {
+            "name": "sprite_probe",
+            "description": "Read-only. Probe the brokered editor's terminal for kitty graphics capabilities — the support query, the e= feature queries, and the mode-2026 sync query — through the sprite bridge, and return the measured capability matrix (graphics, placeholders, cursor_policy, anim_load, anim_control, anim_compose, sync2026; `probed` is false when the probe could not run, and the matrix is then unmeasured rather than incapable). Attach-mode only: in an editor with no attached UI the sprite family refuses by name and writes zero bytes.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "sprite_show",
+            "description": "Execution-class: loads the sprite bridge in the brokered editor and starts the sprite-surface driver sidecar on the named spec — a sprite-clip/2 document played on the bridge's float anchor, or a still PNG shown through vim.ui.img where the terminal supports it. Spawns a driver process and writes image placements to the editor's terminal. The synchronous refusals (already running, frontend, placeholder mode, unknown mode) answer by name from the call itself; the start is then scheduled and the call answers with the session state as of acceptance — read settlement (running, socket, driver job, and any asynchronous geometry refusal in the log tail) through sprite_state. Attach-mode only: refuses by name, writing zero bytes, when the editor has no attached UI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spec": {
+                        "type": "string",
+                        "description": "Absolute path of the spec to display: a sprite-clip/2 JSON document, or a PNG still. It must exist and be a regular file."
+                    },
+                    "mode": {
+                        "type": "string", "enum": ["float", "placeholder"], "default": "float",
+                        "description": "Clip anchor mode. 'float' is the shipped mode. 'placeholder' is not implemented in this build and the bridge refuses it by name (the 2026-12-19 retest reversed the capability verdict; the mode itself is a separate commission). Stills take no mode."
+                    }
+                },
+                "required": ["spec"], "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "sprite_state",
+            "description": "Read-only. The sprite session's state in the brokered editor: whether the driver is running, its mode and socket, whether a still is displayed, and the tail of the driver log. Attach-mode only: refuses by name when the editor has no attached UI.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "sprite_stop",
+            "description": "Execution-class: stop the sprite driver in the brokered editor and tear down the anchor float and any displayed still. Deletes are targeted to this session's own images only — never a delete-all sweep. Returns the settled session state. Attach-mode only: refuses by name when the editor has no attached UI.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false }
         }
     ])
 }
@@ -359,6 +404,10 @@ pub async fn call(
                 )
                 .await
         }
+        "sprite_probe" => sprite::probe(broker).await,
+        "sprite_show" => sprite::show(broker, args).await,
+        "sprite_state" => sprite::state(broker).await,
+        "sprite_stop" => sprite::stop(broker).await,
         _ => Err(Error::InvalidInput(format!("unknown tool: {name}"))),
     }
 }
