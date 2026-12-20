@@ -59,10 +59,7 @@ impl Default for Config {
 /// The config home: `$XDG_CONFIG_HOME` when set and non-empty,
 /// else `$HOME/.config`, else a relative `.config` (the same
 /// shape as the fathom resolver).
-pub fn config_home(
-    xdg: Option<std::ffi::OsString>,
-    home: Option<std::ffi::OsString>,
-) -> PathBuf {
+pub fn config_home(xdg: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> PathBuf {
     if let Some(xdg) = xdg {
         if !xdg.is_empty() {
             return PathBuf::from(xdg);
@@ -84,16 +81,21 @@ pub fn default_config_path() -> PathBuf {
             return PathBuf::from(path);
         }
     }
-    config_home(std::env::var_os("XDG_CONFIG_HOME"), std::env::var_os("HOME"))
-        .join("periscope")
-        .join("periscope.toml")
+    config_home(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+    .join("periscope")
+    .join("periscope.toml")
 }
 
 fn get_string(table: &toml::Table, key: &str) -> Result<Option<String>, String> {
     match table.get(key) {
         None => Ok(None),
         Some(toml::Value::String(value)) => Ok(Some(value.clone())),
-        Some(other) => Err(format!("config key `{key}` must be a string, got {other:?}")),
+        Some(other) => Err(format!(
+            "config key `{key}` must be a string, got {other:?}"
+        )),
     }
 }
 
