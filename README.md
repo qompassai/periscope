@@ -36,12 +36,18 @@ pipelines inside the editor. Formatting is applied to the brokered
 editor's buffer and returned as text — the file on disk is never
 written (`written` is always `false`; write-to-disk tools are a
 later phase behind an explicit enable flag). Linting only reads.
-Four `attention_*` tools serve a joint-attention coordination board
-held in the server process (the MATE protocol, vendored from
-phlow-attention): agents publish an ordered focus, read each other's,
-and ask for an alignment score or a coordination decision. The board
-never touches the editor or the filesystem, and a publish is bound to
-the identity the client presented at `initialize`.
+Four `attention_*` tools are clients of phlow's joint-attention
+coordination board (the MATE protocol): phlow holds the board of
+record, and periscope holds no board of its own. Periscope spawns
+phlow's MCP face (`--phlow-bin`, defaulting to `phlow` on `PATH`) as
+a stdio subprocess and forwards the attention calls to it over a
+lazily opened client connection: agents publish an ordered focus,
+read each other's, and ask for an alignment score or a coordination
+decision. A publish is bound to the client identity presented in the
+request metadata, which periscope stamps into each forwarded call
+for phlow's anti-spoofing check. If phlow cannot be spawned or a
+forwarded call fails, the error surfaces in-band — there is no
+fallback to a local board.
 
 | Tool | What it returns |
 | --- | --- |
@@ -71,7 +77,8 @@ answer (~10 s on a small project) instead of a fast, empty one.
 <summary>Usage</summary>
 
 ```
-periscope [--workspace <dir>] [--attach <socket>] [--nvim-bin <path>]
+periscope [--config <file>] [--workspace <dir>] [--attach <socket>]
+[--nvim-bin <path>] [--phlow-bin <path>]
 ```
 
 - `--workspace` defaults to the current directory and is where the
@@ -118,8 +125,9 @@ stdio transport only — nothing listens on a network port. The
 managed editor's socket lives in a private temp path and is removed
 on shutdown; the broker reaps its child. No tool writes a file to
 disk, renames, or starts a debug session: formatting changes only the
-brokered editor's buffer and is returned as text, and the attention
-board is in-process memory that is dropped when the server exits.
+brokered editor's buffer and is returned as text. Periscope keeps no
+attention-board state of its own — the board is phlow's, reached
+only through the spawned phlow subprocess.
 
 </details>
 
