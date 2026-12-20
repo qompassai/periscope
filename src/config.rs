@@ -60,15 +60,15 @@ impl Default for Config {
 /// else `$HOME/.config`, else a relative `.config` (the same
 /// shape as the fathom resolver).
 pub fn config_home(xdg: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> PathBuf {
-    if let Some(xdg) = xdg {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg);
-        }
+    if let Some(xdg) = xdg
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg);
     }
-    if let Some(home) = home {
-        if !home.is_empty() {
-            return PathBuf::from(home).join(".config");
-        }
+    if let Some(home) = home
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".config");
     }
     PathBuf::from(".config")
 }
@@ -76,10 +76,10 @@ pub fn config_home(xdg: Option<std::ffi::OsString>, home: Option<std::ffi::OsStr
 /// The default config file path: `$PERISCOPE_CONFIG` when set
 /// and non-empty, else `<config home>/periscope/periscope.toml`.
 pub fn default_config_path() -> PathBuf {
-    if let Some(path) = std::env::var_os(CONFIG_ENV) {
-        if !path.is_empty() {
-            return PathBuf::from(path);
-        }
+    if let Some(path) = std::env::var_os(CONFIG_ENV)
+        && !path.is_empty()
+    {
+        return PathBuf::from(path);
     }
     config_home(
         std::env::var_os("XDG_CONFIG_HOME"),
