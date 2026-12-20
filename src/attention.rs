@@ -1,4 +1,5 @@
-//! The joint-attention coordination board, vendored.
+//! The joint-attention protocol core, vendored — and the client
+//! dispatch that reaches the board of record.
 //!
 //! Periscope is a standalone crate, so the protocol core from
 //! `phlow-attention` is vendored here in miniature: the same `Focus`
@@ -6,7 +7,8 @@
 //! and coordination rule, and the same fail-closed behaviour. The two
 //! implementations are kept honest by shared JSON test vectors (see
 //! the tests at the bottom of this file): a focus or decision document
-//! produced by either side parses and decides identically on the other.
+//! produced by either side parses and decides identically on the
+//! other.
 //!
 //! Semantics, in one paragraph: an agent advertises its focus — an
 //! ordered list of salient workspace targets plus the hash of the
@@ -16,19 +18,23 @@
 //! coincides, the lexicographically smaller agent id holds it and the
 //! other defers; otherwise the pair proceeds in parallel.
 //!
-//! The board lives in the server process (a static, like the broker
-//! rendezvous it is): periscope is the one component that can see the
-//! human's editor and every connected agent, which makes it the
-//! natural meeting point. These tools never touch the editor or the
-//! filesystem; write-class concerns stay with the brokered tools.
-
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+//! The board itself is phlow's (GQ-07, ruled 2026-12-20: phlow is
+//! the board of record; periscope is a client). Periscope holds no
+//! board state: its `attention_*` tools validate the request locally,
+//! then forward it to phlow's `phlow_attention_*` tools through the
+//! board client (see `crate::phlow_board`), and phlow's result
+//! document passes back verbatim. Periscope remains the natural
+//! *publisher* of editor-grounded foci — it is the one component
+//! that can see the human's editor and every connected agent — but
+//! publishing is all it does with them; the store, the lease, and
+//! the bloch export live on phlow's side of the wire. These tools
+//! never touch the editor.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value as JsonValue, json};
+use serde_json::Value as JsonValue;
 
 use crate::error::{Error, Result};
+use crate::phlow_board::{PhlowBoard, PhlowBoardConfig};
 
 /// Most agents tracked on one board.
 pub const BOARD_AGENTS_MAX: usize = 64;
@@ -201,118 +207,75 @@ pub fn decide(a: &Focus, b: &Focus) -> Decision {
     }
 }
 
-/// The in-process coordination board.
-#[derive(Debug, Default)]
-pub struct FocusBoard {
-    foci: HashMap<String, Focus>,
+/// The phlow-side tool name for one of periscope's `attention_*`
+/// tools. The argument and result shapes are shared by the vendored
+/// protocol, so the name mapping is the whole translation.
+fn phlow_tool_name(name: &str) -> Option<&'static str> {
+    match name {
+        "attention_publish" => Some("phlow_attention_publish"),
+        "attention_focus" => Some("phlow_attention_focus"),
+        "attention_alignment" => Some("phlow_attention_alignment"),
+        "attention_decide" => Some("phlow_attention_decide"),
+        _ => None,
+    }
 }
 
-impl FocusBoard {
-    /// Publish `focus` on behalf of `caller_id`. The payload's claimed
-    /// agent id must equal the transport identity (anti-spoofing), the
-    /// focus must validate (anti-flood/anti-garbage), and its sequence
-    /// must advance past the stored one (anti-replay).
-    pub fn publish(&mut self, caller_id: &str, focus: Focus) -> Result<()> {
-        if focus.agent_id != caller_id {
+/// Dispatch one `attention_*` tool against phlow's board.
+///
+/// `caller` is the transport identity established for this request;
+/// identity-bound tools fail closed when it is absent. The request
+/// is validated locally first — the same bounds the board enforces,
+/// so a malformed focus or a spoofed payload is refused here, in
+/// periscope's own error text, before any wire traffic — then
+/// forwarded; phlow's board re-runs every check server-side, so the
+/// local pass is an early refusal, never the only one.
+///
+/// `board` is the lazily opened client connection: opened on first
+/// use, dropped after a transport failure so the next call retries
+/// the spawn (the broker's lazy-connect posture, mirrored).
+pub async fn call(
+    board: &mut Option<PhlowBoard>,
+    config: &PhlowBoardConfig,
+    caller: Option<&str>,
+    name: &str,
+    args: &JsonValue,
+) -> Result<JsonValue> {
+    let caller = caller.ok_or_else(|| {
+        Error::InvalidInput("attention tools require an identified client".to_string())
+    })?;
+    let tool = phlow_tool_name(name)
+        .ok_or_else(|| Error::InvalidInput(format!("unknown attention tool: {name}")))?;
+    if name == "attention_publish" {
+        let raw = args.get("focus").ok_or_else(|| {
+            Error::InvalidInput("attention_publish requires a `focus` argument".to_string())
+        })?;
+        let focus: Focus = serde_json::from_value(raw.clone())
+            .map_err(|error| Error::InvalidInput(format!("invalid focus document: {error}")))?;
+        if focus.agent_id != caller {
             return Err(Error::InvalidInput(format!(
-                "focus agent_id {:?} does not match the caller identity {caller_id:?}",
+                "focus agent_id {:?} does not match the caller identity {caller:?}",
                 focus.agent_id
             )));
         }
         focus.validate()?;
-        if !self.foci.contains_key(caller_id) && self.foci.len() >= BOARD_AGENTS_MAX {
-            return Err(Error::InvalidInput(format!(
-                "attention board is full ({BOARD_AGENTS_MAX} agents)"
-            )));
-        }
-        if let Some(previous) = self.foci.get(caller_id)
-            && focus.seq <= previous.seq
-        {
-            return Err(Error::InvalidInput(format!(
-                "stale focus sequence {} (current {})",
-                focus.seq, previous.seq
-            )));
-        }
-        self.foci.insert(caller_id.to_string(), focus);
-        Ok(())
+    } else {
+        required_agent_id(args)?;
     }
-
-    /// The current focus of one agent, if it has published.
-    pub fn get(&self, agent_id: &str) -> Option<&Focus> {
-        self.foci.get(agent_id)
+    if board.is_none() {
+        *board = Some(PhlowBoard::connect(config).await?);
     }
-
-    /// Alignment between two board members, when both have published.
-    pub fn alignment_between(&self, a: &str, b: &str) -> Option<Result<Alignment>> {
-        Some(alignment(self.foci.get(a)?, self.foci.get(b)?))
-    }
-
-    /// Coordination decision between two board members, when both
-    /// have published.
-    pub fn decide_between(&self, a: &str, b: &str) -> Option<Decision> {
-        Some(decide(self.foci.get(a)?, self.foci.get(b)?))
-    }
-}
-
-/// The server-process board: the one rendezvous every connected agent
-/// (and the human's editor state, when it publishes) shares.
-pub fn board() -> &'static Mutex<FocusBoard> {
-    static BOARD: OnceLock<Mutex<FocusBoard>> = OnceLock::new();
-    BOARD.get_or_init(|| Mutex::new(FocusBoard::default()))
-}
-
-/// Dispatch one `attention_*` tool against the process board.
-///
-/// `caller` is the transport identity established at `initialize`;
-/// identity-bound tools fail closed when it is absent.
-pub fn call(caller: Option<&str>, name: &str, args: &JsonValue) -> Result<JsonValue> {
-    let caller = caller.ok_or_else(|| {
-        Error::InvalidInput("attention tools require an identified client".to_string())
-    })?;
-    let mut board = board().lock().expect("attention board lock");
-    match name {
-        "attention_publish" => {
-            let raw = args.get("focus").ok_or_else(|| {
-                Error::InvalidInput("attention_publish requires a `focus` argument".to_string())
-            })?;
-            let focus: Focus = serde_json::from_value(raw.clone())
-                .map_err(|error| Error::InvalidInput(format!("invalid focus document: {error}")))?;
-            let seq = focus.seq;
-            board.publish(caller, focus)?;
-            Ok(json!({"status": "ok", "agent_id": caller, "seq": seq}))
+    let client = board.as_ref().expect("board connected above");
+    match client.call(caller, tool, args.clone()).await {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            if matches!(error, Error::Io { .. }) {
+                // Transport-class failure: the connection is dead
+                // or the peer went away. Drop it; the next call
+                // reopens, exactly as a dead broker is retried.
+                *board = None;
+            }
+            Err(error)
         }
-        "attention_focus" => {
-            let agent_id = required_agent_id(args)?;
-            let focus = board
-                .get(agent_id)
-                .map(|focus| serde_json::to_value(focus).expect("focus serialises"));
-            Ok(json!({"status": "ok", "focus": focus}))
-        }
-        "attention_alignment" => {
-            let partner = required_agent_id(args)?;
-            let score = board.alignment_between(caller, partner).ok_or_else(|| {
-                Error::InvalidInput("both agents must publish a focus before alignment".to_string())
-            })??;
-            Ok(json!({
-                "status": "ok",
-                "alignment": serde_json::to_value(score).expect("alignment serialises"),
-            }))
-        }
-        "attention_decide" => {
-            let partner = required_agent_id(args)?;
-            let decision = board.decide_between(caller, partner).ok_or_else(|| {
-                Error::InvalidInput(
-                    "both agents must publish a focus before a decision".to_string(),
-                )
-            })?;
-            Ok(json!({
-                "status": "ok",
-                "decision": serde_json::to_value(decision).expect("decision serialises"),
-            }))
-        }
-        _ => Err(Error::InvalidInput(format!(
-            "unknown attention tool: {name}"
-        ))),
     }
 }
 
@@ -382,45 +345,23 @@ mod tests {
     }
 
     #[test]
-    fn board_rejects_spoofing_replay_and_floods() {
-        let mut board = FocusBoard::default();
-        let alice = focus("alice", "h", 1, &["x"]);
-        // Spoofing: payload names someone else.
-        assert!(board.publish("mallory", alice.clone()).is_err());
-        board.publish("alice", alice).expect("honest publish");
-        // Replay: same or lower sequence.
-        assert!(
-            board
-                .publish("alice", focus("alice", "h", 1, &["y"]))
-                .is_err()
+    fn tool_names_map_to_phlows_board() {
+        assert_eq!(
+            phlow_tool_name("attention_publish"),
+            Some("phlow_attention_publish")
         );
-        assert!(
-            board
-                .publish("alice", focus("alice", "h", 0, &["y"]))
-                .is_err()
+        assert_eq!(
+            phlow_tool_name("attention_focus"),
+            Some("phlow_attention_focus")
         );
-        // Flood: over the target bound.
-        let wide: Vec<String> = (0..=FOCUS_TARGETS_MAX).map(|i| format!("t{i}")).collect();
-        let flood = Focus {
-            agent_id: "alice".to_string(),
-            snapshot_hash: "h".to_string(),
-            seq: 2,
-            targets: wide,
-        };
-        assert!(board.publish("alice", flood).is_err());
-        // Board capacity: 64 distinct agents, the 65th is refused but
-        // tracked agents keep updating.
-        let mut full = FocusBoard::default();
-        for i in 0..BOARD_AGENTS_MAX {
-            let id = format!("agent-{i}");
-            full.publish(&id, focus(&id, "h", 1, &["x"]))
-                .expect("within capacity");
-        }
-        assert!(
-            full.publish("agent-new", focus("agent-new", "h", 1, &["x"]))
-                .is_err()
+        assert_eq!(
+            phlow_tool_name("attention_alignment"),
+            Some("phlow_attention_alignment")
         );
-        full.publish("agent-0", focus("agent-0", "h", 2, &["z"]))
-            .expect("tracked agents still update a full board");
+        assert_eq!(
+            phlow_tool_name("attention_decide"),
+            Some("phlow_attention_decide")
+        );
+        assert_eq!(phlow_tool_name("broker_status"), None);
     }
 }

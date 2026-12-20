@@ -17,5 +17,6 @@ pub mod codec;
 pub mod error;
 pub mod guard;
 pub mod lua;
+pub mod phlow_board;
 pub mod server;
 pub mod tools;

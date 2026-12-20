@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 //! Periscope entry point.
 //!
-//! Usage: `periscope [--workspace DIR] [--attach SOCK] [--nvim-bin PATH]`
+//! Usage: `periscope [--workspace DIR] [--attach SOCK] [--nvim-bin PATH]
+//! [--phlow-bin PATH]`
 //!
 //! Speaks MCP on stdio. All diagnostics go to stderr; stdout carries
 //! protocol traffic only. Configuration errors (a missing workspace)
@@ -14,8 +15,11 @@
 //! version in `_meta` — there is no `initialize` handshake. Legacy
 //! contact is refused at the stdio front door (see `guard`) with
 //! the typed `-32022` unsupported-version error, naming 2026-07-28
-//! as the one supported version. The broker, the tool surface, and
-//! the attention board are unchanged.
+//! as the one supported version. The broker and the tool surface
+//! are unchanged; the attention board is now phlow's — periscope
+//! forwards its attention tools to phlow's board, the board of
+//! record since GQ-07 (ruled 2026-12-20), and holds no board
+//! state of its own.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,6 +27,7 @@ use std::sync::Arc;
 
 use periscope::broker::BrokerConfig;
 use periscope::guard;
+use periscope::phlow_board::PhlowBoardConfig;
 use periscope::server::PeriscopeServer;
 use rmcp::ServiceExt;
 use rmcp::transport::async_rw::AsyncRwTransport;
@@ -34,11 +39,13 @@ use tokio::sync::Mutex;
 const DUPLEX_BUFFER_BYTES: usize = 1024 * 1024;
 
 fn main() -> ExitCode {
-    let config = match parse_args() {
-        Ok(config) => config,
+    let (config, board_config) = match parse_args() {
+        Ok(pair) => pair,
         Err(message) => {
             eprintln!("periscope: {message}");
-            eprintln!("usage: periscope [--workspace DIR] [--attach SOCK] [--nvim-bin PATH]");
+            eprintln!(
+                "usage: periscope [--workspace DIR] [--attach SOCK] [--nvim-bin PATH] [--phlow-bin PATH]"
+            );
             return ExitCode::from(2);
         }
     };
@@ -52,7 +59,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(config)) {
+    match runtime.block_on(run(config, board_config)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("periscope: serve loop ended: {error}");
@@ -66,14 +73,14 @@ fn main() -> ExitCode {
 /// back to stdout through the same lock the guard writes with. When
 /// the serve ends (stdin EOF), the broker is shut down — the
 /// baseline front end's exit contract.
-async fn run(config: BrokerConfig) -> std::io::Result<()> {
+async fn run(config: BrokerConfig, board_config: PhlowBoardConfig) -> std::io::Result<()> {
     let (client_side, server_side) = tokio::io::duplex(DUPLEX_BUFFER_BYTES);
     let (server_read, server_write) = tokio::io::split(server_side);
     let (client_read, client_write) = tokio::io::split(client_side);
     let stdout: guard::SharedStdout = Arc::new(Mutex::new(tokio::io::stdout()));
 
     let ordering = guard::Ordering::new();
-    let handler = PeriscopeServer::new(config);
+    let handler = PeriscopeServer::new(config, board_config);
     let serve_handler = handler.clone();
     let serve = tokio::spawn(async move {
         let transport = AsyncRwTransport::new_server(server_read, server_write);
@@ -114,14 +121,17 @@ async fn run(config: BrokerConfig) -> std::io::Result<()> {
         pump.abort();
     }
     handler.shutdown_broker().await;
+    handler.shutdown_board().await;
     guard_result.and(serve_result)
 }
 
-/// Parse the (deliberately tiny) CLI into a broker configuration.
-fn parse_args() -> Result<BrokerConfig, String> {
+/// Parse the (deliberately tiny) CLI into a broker configuration
+/// and a board-client configuration.
+fn parse_args() -> Result<(BrokerConfig, PhlowBoardConfig), String> {
     let mut workspace: Option<PathBuf> = None;
     let mut attach_socket: Option<PathBuf> = None;
     let mut nvim_bin: PathBuf = PathBuf::from("nvim");
+    let mut phlow_bin: PathBuf = PathBuf::from("phlow");
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut take_value = |flag: &str| -> Result<String, String> {
@@ -134,6 +144,7 @@ fn parse_args() -> Result<BrokerConfig, String> {
                 attach_socket = Some(PathBuf::from(take_value("--attach")?));
             }
             "--nvim-bin" => nvim_bin = PathBuf::from(take_value("--nvim-bin")?),
+            "--phlow-bin" => phlow_bin = PathBuf::from(take_value("--phlow-bin")?),
             "--help" | "-h" => {
                 return Err("periscope speaks MCP on stdio; it has no interactive mode".to_string());
             }
@@ -153,9 +164,12 @@ fn parse_args() -> Result<BrokerConfig, String> {
             workspace.display()
         ));
     }
-    Ok(BrokerConfig {
-        attach_socket,
-        nvim_bin,
-        workspace,
-    })
+    Ok((
+        BrokerConfig {
+            attach_socket,
+            nvim_bin,
+            workspace,
+        },
+        PhlowBoardConfig { command: phlow_bin },
+    ))
 }

@@ -4,8 +4,9 @@
 //! tool handlers are the hand-rolled server's, reached through the
 //! same dispatch the baseline's front end ran (see the retired
 //! `mcp.rs` contract, now carried here): attention tools are served
-//! from the in-process coordination board before any broker
-//! connection is opened; the broker connects lazily on the first
+//! from phlow's coordination board — the board of record since
+//! GQ-07 (ruled 2026-12-20) — through the board client, before any
+//! broker connection is opened; the broker connects lazily on the first
 //! brokered call and is retried per call while it stays unavailable;
 //! a tools/call is answered in-band (tool failures are results with
 //! `isError: true`, never protocol errors). Only the framing changes
@@ -50,6 +51,7 @@ use tokio::sync::Mutex;
 
 use crate::attention;
 use crate::broker::{BrokerConfig, NvimBroker};
+use crate::phlow_board::{PhlowBoard, PhlowBoardConfig};
 use crate::tools;
 
 /// The tool catalog: names, descriptions, and input schemas are the
@@ -92,10 +94,14 @@ fn tool_error(message: &str) -> CallToolResult {
 
 /// Mutable server state behind the dispatch mutex: the lazily
 /// connected broker (the baseline connected on first use and kept
-/// the connection for the process's life).
+/// the connection for the process's life) and the lazily opened
+/// board client (the same posture: opened on first attention use,
+/// re-opened after a transport failure).
 struct State {
     broker: Option<NvimBroker>,
     broker_config: BrokerConfig,
+    board: Option<PhlowBoard>,
+    board_config: PhlowBoardConfig,
 }
 
 /// The server handler. Owns the broker lifecycle the baseline's
@@ -109,11 +115,13 @@ pub struct PeriscopeServer {
 }
 
 impl PeriscopeServer {
-    pub fn new(broker_config: BrokerConfig) -> Self {
+    pub fn new(broker_config: BrokerConfig, board_config: PhlowBoardConfig) -> Self {
         PeriscopeServer {
             state: Arc::new(Mutex::new(State {
                 broker: None,
                 broker_config,
+                board: None,
+                board_config,
             })),
         }
     }
@@ -128,6 +136,16 @@ impl PeriscopeServer {
         }
     }
 
+    /// Close the board client connection, if one was ever opened
+    /// (the phlow subprocess is reaped with it). Called once the
+    /// serve has ended, alongside the broker shutdown.
+    pub async fn shutdown_board(&self) {
+        let board = self.state.lock().await.board.take();
+        if let Some(board) = board {
+            board.close().await;
+        }
+    }
+
     /// The baseline's `call_tool`, unchanged: attention first (it
     /// never touches the editor), then the lazy broker connect,
     /// then the tool dispatch. Caller identity is the transport
@@ -139,7 +157,15 @@ impl PeriscopeServer {
         arguments: &Value,
     ) -> CallToolResult {
         if name.starts_with("attention_") {
-            return match attention::call(caller, name, arguments) {
+            return match attention::call(
+                &mut state.board,
+                &state.board_config,
+                caller,
+                name,
+                arguments,
+            )
+            .await
+            {
                 Ok(result) => text_result(result.to_string(), false),
                 Err(error) => tool_error(&error.to_string()),
             };

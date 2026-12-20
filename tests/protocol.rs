@@ -79,6 +79,24 @@ fn dead_broker_args() -> Vec<String> {
     ]
 }
 
+/// The board stub's launch: periscope's attention tools are
+/// clients of phlow's board (GQ-07), so the attention tests run
+/// against the stub board server shipped as a companion binary
+/// (`src/bin/phlow_board_stub.rs` — a bin target, so cargo sets
+/// `CARGO_BIN_EXE_phlow_board_stub` for the tests).
+fn board_args() -> Vec<String> {
+    vec![
+        "--phlow-bin".to_string(),
+        env!("CARGO_BIN_EXE_phlow_board_stub").to_string(),
+    ]
+}
+
+fn board_and_dead_broker_args() -> Vec<String> {
+    let mut args = board_args();
+    args.extend(dead_broker_args());
+    args
+}
+
 impl Client {
     async fn send(&mut self, message: &JsonValue) {
         let mut text = message.to_string();
@@ -339,7 +357,7 @@ async fn tools_call_with_dead_broker_is_a_tool_error() {
 
 #[tokio::test]
 async fn attention_round_trip_binds_to_the_caller_identity() {
-    let mut client = spawn_server(&dead_broker_args()).await;
+    let mut client = spawn_server(&board_and_dead_broker_args()).await;
     client.discover(1).await;
     let focus = json!({"agent_id": "periscope-test", "snapshot_hash": "frame-a",
                        "seq": 1, "targets": ["src/a.rs", "src/b.rs"]});
@@ -500,7 +518,7 @@ async fn run_tools_reject_bad_arguments_before_any_editor_work() {
 
 #[tokio::test]
 async fn pipelined_requests_are_correlated_by_id() {
-    let mut client = spawn_server(&dead_broker_args()).await;
+    let mut client = spawn_server(&board_and_dead_broker_args()).await;
     client.discover(1).await;
     // Three requests in flight at once; rmcp may answer them out of
     // order — the ids, not the positions, carry the correlation.
@@ -537,5 +555,34 @@ async fn oversized_line_is_rejected_and_server_survives() {
         json!("message exceeds size limit")
     );
     client.discover(1).await;
+    client.finish().await;
+}
+
+#[tokio::test]
+async fn attention_without_a_board_server_fails_closed() {
+    // No board server behind --phlow-bin: attention calls are
+    // in-band errors — never a silent fallback to a local board,
+    // which is what the GQ-07 fold retired — the spawn is retried
+    // per call, and the server stays alive.
+    let args = vec![
+        "--phlow-bin".to_string(),
+        "/nonexistent/phlow-board".to_string(),
+        "--attach".to_string(),
+        "/nonexistent/periscope-test.sock".to_string(),
+    ];
+    let mut client = spawn_server(&args).await;
+    client.discover(1).await;
+    let focus = json!({"agent_id": "periscope-test", "snapshot_hash": "frame-a",
+                       "seq": 1, "targets": ["src/a.rs"]});
+    let response = client
+        .call(2, "attention_publish", json!({"focus": focus}))
+        .await;
+    assert_eq!(response["result"]["isError"], json!(true));
+    let text = tool_text(&response);
+    assert!(text.contains("phlow board"), "got: {text}");
+    let response = client
+        .call(3, "attention_focus", json!({"agent_id": "periscope-test"}))
+        .await;
+    assert_eq!(response["result"]["isError"], json!(true));
     client.finish().await;
 }
