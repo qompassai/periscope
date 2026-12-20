@@ -1314,7 +1314,11 @@ impl Kitty {
     /// positions it is wrapped in save/restore). Re-placing the same
     /// (image, placement) pair replaces it in place - this one small
     /// command (~70 bytes) is the entire hot path: frame changes,
-    /// travel steps, and turns are all re-places.
+    /// travel steps, and turns are all re-places. `off_px` is the
+    /// sub-cell offset within the first cell, carried by the kitty
+    /// X=/Y= keys and emitted only when non-zero (cure #1 port), so
+    /// a cell-aligned placement is byte-identical to the pre-cure
+    /// wire form.
     #[allow(clippy::too_many_arguments)] // protocol placement is one flat key set
     fn place_frame(
         &mut self,
@@ -1328,6 +1332,7 @@ impl Kitty {
         rows: i64,
         cols: i64,
         z: i64,
+        off_px: (i64, i64),
         sync2026: bool,
     ) -> Result<(), String> {
         // One buffered burst per placement: save-cursor, CUP, APC,
@@ -1342,9 +1347,14 @@ impl Kitty {
         }
         burst.extend_from_slice(b"\x1b7");
         burst.extend_from_slice(format!("\x1b[{row};{col}H").as_bytes());
+        let off = if off_px == (0, 0) {
+            String::new()
+        } else {
+            format!(",X={},Y={}", off_px.0, off_px.1)
+        };
         burst.extend_from_slice(
             format!(
-                "\x1b_Ga=p,I={image_number},p={placement_id},x={src_x},y=0,w={src_w},h={src_h},c={cols},r={rows},z={z},C=1,q=1\x1b\\"
+                "\x1b_Ga=p,I={image_number},p={placement_id},x={src_x},y=0,w={src_w},h={src_h},c={cols},r={rows}{off},z={z},C=1,q=1\x1b\\"
             )
             .as_bytes(),
         );
@@ -1409,23 +1419,49 @@ struct Anchor {
     cols: i64,
 }
 
-/// Triangle-wave travel over the corridor: offset rises to `span` walking
-/// right (clip slot 0), falls back walking left (slot 1). Pure function of
-/// the tick — the same spec and the same tick always decide the same
-/// placement (D-1397 determinism).
-fn travel_at(travel: &Travel, sprite_cols: i64, tick: u64) -> (i64, usize) {
-    let span = (travel.corridor_cols - sprite_cols).max(0);
-    if span == 0 || travel.every_n_ticks <= 0 {
-        return (travel.start_offset, 0);
+/// Triangle-wave travel over the corridor, evaluated in PIXEL space
+/// (sprite-overlay cure #1, ported 2026-12-19): the distance is the
+/// whole product `tick x cells_per_tick x cell_w / every_n_ticks`
+/// under one integer division, so the position is a pure function of
+/// the tick (D-1397 determinism) that advances in sub-cell steps
+/// instead of dwelling a whole cell per step. Returns the travel
+/// position in pixels (start_offset included) and the direction slot
+/// (0 = walking right, 1 = walking left). Average speed, cell
+/// trajectory, and wave period are unchanged from the pre-cure cell
+/// form; only the quantisation is gone.
+fn travel_at_px(travel: &Travel, sprite_cols: i64, tick: u64, cell_w: i64) -> (i64, usize) {
+    let span_px = (travel.corridor_cols - sprite_cols).max(0) * cell_w.max(1);
+    let start_px = travel.start_offset * cell_w.max(1);
+    if span_px == 0 || travel.every_n_ticks <= 0 {
+        return (start_px, 0);
     }
-    let steps = (tick as i64 / travel.every_n_ticks) * travel.cells_per_tick;
-    let period = 2 * span;
-    let phase = steps.rem_euclid(period.max(1));
-    if phase <= span {
-        (travel.start_offset + phase, 0)
+    let cpt = travel.cells_per_tick.max(1);
+    let dist = (tick as i64 * cpt * cell_w.max(1)) / travel.every_n_ticks;
+    let period = 2 * span_px;
+    let phase = dist.rem_euclid(period);
+    if phase <= span_px {
+        (start_px + phase, 0)
     } else {
-        (travel.start_offset + (period - phase), 1)
+        (start_px + (period - phase), 1)
     }
+}
+
+/// The travel position split as the wire needs it: the containing
+/// cell (offset from the anchor column) and the sub-cell remainder
+/// in pixels — the euclid split the kitty `X=` key carries (the
+/// protocol requires the offset to be smaller than the cell it
+/// offsets within; the split guarantees it).
+fn travel_col_off(travel: &Travel, sprite_cols: i64, tick: u64, cell_w: i64) -> (i64, i64, usize) {
+    let (px, dir) = travel_at_px(travel, sprite_cols, tick, cell_w);
+    let cw = cell_w.max(1);
+    (px.div_euclid(cw), px.rem_euclid(cw), dir)
+}
+
+/// The deterministic frame clock: the frame shown at a tick derives
+/// from the tick count alone, never from wall time (D-1397).
+fn clip_frame(clip: &Clip, tick: u64, tick_ms: u64) -> i64 {
+    let ftick = (tick * tick_ms) / (clip.frame_ms as u64);
+    clip.frames[(ftick as usize) % clip.frames.len()]
 }
 
 struct Log {
@@ -1493,6 +1529,33 @@ fn abstain_reason(tty_path: &str) -> Option<String> {
     None
 }
 
+/// The terminal's cell size in pixels, from the same TIOCGWINSZ
+/// geometry the abstention gate checks: pixel size / grid size.
+/// None when the geometry cannot yield a cell — the play path then
+/// keeps whole-cell travel (the pre-cure behaviour) and logs the
+/// fallback by name.
+fn cell_px(tty_path: &str) -> Option<(i64, i64)> {
+    use std::os::unix::io::AsRawFd;
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(tty_path)
+        .ok()?;
+    let mut ws = Winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let rc = unsafe { ioctl(f.as_raw_fd(), 0x5413, &mut ws as *mut Winsize) };
+    if rc != 0 || ws.ws_col == 0 || ws.ws_row == 0 || ws.ws_xpixel == 0 || ws.ws_ypixel == 0 {
+        return None;
+    }
+    let w = (ws.ws_xpixel / ws.ws_col) as i64;
+    let h = (ws.ws_ypixel / ws.ws_row) as i64;
+    if w <= 0 || h <= 0 { None } else { Some((w, h)) }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_play(
     spec_path: &Path,
@@ -1528,6 +1591,20 @@ fn run_play(
         eprintln!("sprite-surface: ABSTAIN {reason}");
         return Ok(());
     }
+
+    // Cell geometry for sub-cell travel (cure #1 port): measured
+    // once from the tty; travel is a pure function of the tick and
+    // this size for the whole run.
+    let (cell_w, _) = match cell_px(tty_path) {
+        Some(px) => {
+            log.line(&format!("CELL w={} h={}", px.0, px.1));
+            px
+        }
+        None => {
+            log.line("CELL unavailable - travel falls back to whole cells");
+            (1, 1)
+        }
+    };
 
     // tmux (register M1): passthrough off means tmux consumes every
     // graphics sequence silently - the worst failure mode there is.
@@ -1684,7 +1761,7 @@ fn run_play(
     let mut anchor_known = false;
     let placement_id = 1u32;
     let z = 5;
-    let mut current: Option<(i64, i64)> = None; // (global frame idx, col)
+    let mut current: Option<(i64, i64, i64)> = None; // (global frame idx, col, off px)
     let mut stopped = false;
 
     let tick_ms = spec
@@ -1809,17 +1886,16 @@ fn run_play(
             last_tick = Instant::now();
             tick += 1;
             if anchor_known {
-                let (offset, dir) = match &spec.travel {
-                    Some(t) => travel_at(t, anchor.cols, tick),
-                    None => (0, 0),
+                let (off_cells, off_px, dir) = match &spec.travel {
+                    Some(t) => travel_col_off(t, anchor.cols, tick, cell_w),
+                    None => (0, 0, 0),
                 };
                 let clip = &spec.clips[if dir == 0 { right_idx } else { left_idx }];
                 // deterministic frame clock: derived from the tick count,
                 // never from wall time (D-1397)
-                let ftick = (tick * tick_ms) / (clip.frame_ms as u64);
-                let frame = clip.frames[(ftick as usize) % clip.frames.len()];
-                let col = anchor.col + offset;
-                if current != Some((frame, col)) {
+                let frame = clip_frame(clip, tick, tick_ms);
+                let col = anchor.col + off_cells;
+                if current != Some((frame, col, off_px)) {
                     if let Err(e) = kitty.place_frame(
                         spec.strip.image_number,
                         placement_id,
@@ -1831,15 +1907,16 @@ fn run_play(
                         anchor.rows,
                         anchor.cols,
                         z,
+                        (off_px, 0),
                         caps.sync2026,
                     ) {
                         log.line(&format!("WARN place_frame: {e}"));
                     } else {
                         log.line(&format!(
-                            "PLACE tick={tick} frame={frame} col={col} wire_bytes_total={}",
+                            "PLACE tick={tick} frame={frame} col={col} off={off_px} wire_bytes_total={}",
                             kitty.bytes_written
                         ));
-                        current = Some((frame, col));
+                        current = Some((frame, col, off_px));
                     }
                 }
             }
@@ -2155,13 +2232,103 @@ mod tests {
             right_clip: "walk_r".into(),
             left_clip: "walk_l".into(),
         };
-        // sprite 30 cols wide -> span 10; offset rises 0..10 then falls
-        assert_eq!(travel_at(&t, 30, 0), (0, 0));
-        assert_eq!(travel_at(&t, 30, 20), (10, 0));
-        assert_eq!(travel_at(&t, 30, 22), (9, 1));
-        assert_eq!(travel_at(&t, 30, 40), (0, 0));
+        // sprite 30 cols wide -> span 10 cells = 100 px at 10 px
+        // cells; the pixel form walks the same triangle the cell
+        // form did (0..100 px rising, then falling)
+        assert_eq!(travel_at_px(&t, 30, 0, 10), (0, 0));
+        assert_eq!(travel_at_px(&t, 30, 20, 10), (100, 0));
+        assert_eq!(travel_at_px(&t, 30, 22, 10), (90, 1));
+        assert_eq!(travel_at_px(&t, 30, 40, 10), (0, 0));
+        // sub-cell steps: one tick is half a cell at this rate,
+        // where the cell form dwelled two ticks per step
+        assert_eq!(travel_at_px(&t, 30, 1, 10), (5, 0));
+        assert_eq!(travel_at_px(&t, 30, 3, 10), (15, 0));
+        // the euclid split: containing cell + remainder for the X= key
+        assert_eq!(travel_col_off(&t, 30, 1, 10), (0, 5, 0));
+        assert_eq!(travel_col_off(&t, 30, 2, 10), (1, 0, 0));
+        assert_eq!(travel_col_off(&t, 30, 3, 10), (1, 5, 0));
         // twin-run determinism: same tick, same decision
-        assert_eq!(travel_at(&t, 30, 12345), travel_at(&t, 30, 12345));
+        assert_eq!(
+            travel_at_px(&t, 30, 12345, 10),
+            travel_at_px(&t, 30, 12345, 10)
+        );
+    }
+
+    #[test]
+    fn place_stream_travel_advances_subcell_every_tick() {
+        // The fold's travel acceptance (added with the cure #1 port,
+        // 2026-12-19): the PLACE stream the play loop emits for the
+        // walk fixture must show sub-cell progression — position
+        // advancing every tick with no 2-tick dwell — while the
+        // frame clock keeps its pre-cure cadence (frame a function
+        // of the tick alone, one step per tick at frame_ms ==
+        // tick_ms). The stream below is built from the same three
+        // decisions the loop makes per tick (travel_col_off,
+        // clip_frame, the PLACE line's own fields).
+        let travel = Travel {
+            tick_ms: 100,
+            cells_per_tick: 1,
+            every_n_ticks: 2,
+            corridor_cols: 40,
+            start_offset: 0,
+            right_clip: "walk_r".into(),
+            left_clip: "walk_l".into(),
+        };
+        let clips = [
+            Clip {
+                name: "walk_r".into(),
+                frames: (0..8).collect(),
+                frame_ms: 100,
+            },
+            Clip {
+                name: "walk_l".into(),
+                frames: (8..16).collect(),
+                frame_ms: 100,
+            },
+        ];
+        let (anchor_col, anchor_cols, cell_w, tick_ms) = (5i64, 27i64, 10i64, 100u64);
+        let mut lines = Vec::new();
+        for tick in 0..48u64 {
+            let (off_cells, off_px, dir) = travel_col_off(&travel, anchor_cols, tick, cell_w);
+            let frame = clip_frame(&clips[dir], tick, tick_ms);
+            let col = anchor_col + off_cells;
+            lines.push(format!(
+                "PLACE tick={tick} frame={frame} col={col} off={off_px}"
+            ));
+        }
+        let field = |l: &str, key: &str| -> i64 {
+            l.split_whitespace()
+                .find_map(|tok| tok.strip_prefix(key))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let pos: Vec<i64> = lines
+            .iter()
+            .map(|l| field(l, "col=") * cell_w + field(l, "off="))
+            .collect();
+        // no dwell anywhere in the run: every tick moves the position
+        for w in pos.windows(2) {
+            assert_ne!(w[0], w[1], "2-tick dwell in PLACE stream: {lines:?}");
+        }
+        // the step is the authored half-cell: |delta| == 5 px per tick
+        for w in pos.windows(2) {
+            assert_eq!((w[1] - w[0]).abs(), 5, "non-uniform step: {lines:?}");
+        }
+        // sub-cell positions really occur (the pre-cure stream had none)
+        assert!(lines.iter().any(|l| l.contains("off=5")), "{lines:?}");
+        // corridor ends: 50 px at the anchor, span end 180 px at tick 26
+        assert_eq!(pos[0], 50);
+        assert_eq!(pos[26], 180);
+        // frame cadence unchanged: right clip frames 0..8 one per
+        // tick, wrapping at 8; the left clip answers after the turn
+        let frames: Vec<i64> = lines.iter().map(|l| field(l, "frame=")).collect();
+        assert_eq!(&frames[..8], &[0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(frames[8], 0);
+        assert!(
+            (8..16).contains(&frames[27]),
+            "left clip after turn: {lines:?}"
+        );
     }
 
     #[test]
