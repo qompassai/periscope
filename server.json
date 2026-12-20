@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "ai.qompass/periscope",
   "title": "Periscope",
-  "description": "MCP broker into your live Neovim/diver config: LSP, formatters, linters, DAP, MATE attention.",
-  "version": "0.1.1",
+  "description": "MCP broker into your live Neovim/diver config: LSP, formatters, linters, DAP, MATE attention, sprite display.",
+  "version": "0.2.0",
   "websiteUrl": "https://qompass.ai/solutions/periscope/",
   "repository": {
     "url": "https://github.com/qompassai/periscope",
@@ -13,7 +13,7 @@
     {
       "registryType": "cargo",
       "identifier": "periscope-mcp",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "transport": {
         "type": "stdio"
       }

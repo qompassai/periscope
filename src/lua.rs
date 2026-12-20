@@ -729,6 +729,95 @@ return {
     )
 }
 
+/// Shared prelude for the sprite family: the attach-mode gate and
+/// the bridge loader. The gate runs before anything else — in an
+/// editor with no attached UI the family refuses by name and the
+/// bridge is never loaded, so no probe burst reaches a terminal, no
+/// driver is spawned, and no float is created. The loader sets the
+/// driver location in the editor's environment before the bridge
+/// reads it, then reuses the module the bridge registered for
+/// itself (one state table across broker loads and hand loads); a
+/// registered copy that predates the fold (no probe / precheck /
+/// state_table)
+/// is replaced by the vendored one.
+const SPRITE_PRELUDE: &str = r"
+local function sprite_refusal(name, message)
+  return { refused = true, name = name, message = message }
+end
+local function sprite_load(bridge_path, bin_path)
+  if #vim.api.nvim_list_uis() == 0 then
+    return nil, sprite_refusal('sprite_requires_attached_ui',
+      'the sprite family displays in the editor terminal; this editor has no attached UI, so nothing was probed, spawned, or written')
+  end
+  vim.env.SPRITE_SURFACE_BIN = bin_path
+  local cached = rawget(_G, '__periscope_sprite_surface')
+  if type(cached) == 'table'
+    and type(cached.probe) == 'function'
+    and type(cached.precheck) == 'function'
+    and type(cached.state_table) == 'function' then
+    return cached
+  end
+  local chunk, load_err = loadfile(bridge_path)
+  if not chunk then
+    return nil, sprite_refusal('sprite_bridge_unavailable',
+      'cannot load the vendored sprite bridge at ' .. bridge_path .. ': ' .. tostring(load_err))
+  end
+  local ok, module = pcall(chunk)
+  if not ok or type(module) ~= 'table' then
+    return nil, sprite_refusal('sprite_bridge_unavailable',
+      'the vendored sprite bridge failed to load: ' .. tostring(module))
+  end
+  return module
+end
+";
+
+/// Sprite capability probe: run the bridge's terminal probe and
+/// return the measured capability matrix.
+/// Arguments: bridge_path, driver_bin_path.
+pub fn sprite_probe() -> String {
+    format!(
+        "{SPRITE_PRELUDE}\nlocal bridge_path, bin_path = ...\nlocal module, refusal = sprite_load(bridge_path, bin_path)\nif not module then return refusal end\nreturn module.probe()\n"
+    )
+}
+
+/// Sprite show: start the driver on a clip spec, or display a
+/// still, and answer with the session state. The bridge's start is
+/// fire-and-forget by design — its hand interface never waits — so
+/// the chunk answers the synchronous decisions through the bridge's
+/// precheck (already-running, frontend, placeholder, unknown mode)
+/// and schedules the start itself on the editor's main loop,
+/// returning the state as of acceptance. The asynchronous refusals
+/// (geometry, grid) and the running state settle behind it and are
+/// read through `sprite_state`. This shape is also a robustness
+/// contract: measured live, a chunk that called start inline and
+/// waited on its settle intermittently failed to return for tens
+/// of seconds on a cold real-config editor while the start landed
+/// and played correctly underneath it; the scheduled shape keeps
+/// every sprite chunk synchronous and bounded.
+/// Arguments: bridge_path, driver_bin_path, spec, mode, kind.
+pub fn sprite_show() -> String {
+    format!(
+        "{SPRITE_PRELUDE}\nlocal bridge_path, bin_path, spec, mode, kind = ...\nlocal module, refusal = sprite_load(bridge_path, bin_path)\nif not module then return refusal end\nif kind == 'still' then\n  return module.still(spec)\nend\nlocal pre = module.precheck(mode)\nif pre then return pre end\nvim.schedule(function() module.start(mode, spec) end)\nreturn module.state_table()\n"
+    )
+}
+
+/// Sprite state: the session state as data.
+/// Arguments: bridge_path, driver_bin_path.
+pub fn sprite_state() -> String {
+    format!(
+        "{SPRITE_PRELUDE}\nlocal bridge_path, bin_path = ...\nlocal module, refusal = sprite_load(bridge_path, bin_path)\nif not module then return refusal end\nreturn module.state_table()\n"
+    )
+}
+
+/// Sprite stop: stop the driver, tear down the anchor and any
+/// still, and answer with the settled session state.
+/// Arguments: bridge_path, driver_bin_path.
+pub fn sprite_stop() -> String {
+    format!(
+        "{SPRITE_PRELUDE}\nlocal bridge_path, bin_path = ...\nlocal module, refusal = sprite_load(bridge_path, bin_path)\nif not module then return refusal end\nreturn module.stop()\n"
+    )
+}
+
 /// Every snippet the server can execute, for the syntax gate in tests.
 pub fn all_snippets() -> Vec<String> {
     vec![
@@ -744,5 +833,9 @@ pub fn all_snippets() -> Vec<String> {
         document_symbols(),
         run_format(),
         run_lint(),
+        sprite_probe(),
+        sprite_show(),
+        sprite_state(),
+        sprite_stop(),
     ]
 }
