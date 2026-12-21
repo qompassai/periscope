@@ -1,5 +1,26 @@
-//! sprite-surface — the estate's presentation layer for sprite animation.
-//! Fold provenance (2026-12-19): this driver was folded into the periscope repo from qompassai/sprite-surface @ 2b184aa (MIT) under the sprite-surface to Periscope fold determination (hatch workspace/sprite-surface-mcp-home-20261219/DETERMINATION.md). It stays a standalone binary with its own CLI (convert/freeze/hash/play/probe/stop/reset); the broker sprite family drives the play path through the bridge + line-socket contract, unchanged. Periscope itself is Apache-2.0; this file keeps its original MIT terms (see the sprite-surface repo history).
+//! sprite-surface — the estate's presentation layer for sprite animation,
+//! driven by the sprite-overlay crate.
+//!
+//! Provenance: the driver was written as qompassai/sprite-surface
+//! @ 2b184aa (MIT), folded into the periscope repo as a sidecar
+//! binary on 2026-12-19 under the fold determination (hatch
+//! `~/workspace/sprite-surface-mcp-home-20261219/DETERMINATION.md`),
+//! and converged into the sprite-overlay crate on 2026-12-20 under
+//! the Owner's convergence ruling (hatch
+//! `~/workspace/sprite-surface-periscope-fold-20261219/RECORD.md`,
+//! convergence addendum): this file is now a bin of the
+//! sprite-overlay package, and the mechanisms the two codebases
+//! used to carry twice — corridor travel, front-end detection,
+//! JSON/canonicalisation, SHA-256, base64 — live once, in the
+//! crate (`layout::travel_at_px`, `frontend::detect`, `json`,
+//! `sha`, `backend::base64_encode`). What stays in this file is the
+//! seam itself: the CLI, the sprite-clip/2 spec contract, the
+//! bridge's caps file + line-socket contract, the driver log, and
+//! the kitty wire dialect the seam measured (number-addressed
+//! transmit, error-audible placements, assigned-id teardown, tmux
+//! envelope, mode-2026 sync wrap). Periscope itself is Apache-2.0;
+//! this file keeps its original MIT terms (see the sprite-surface
+//! repo history).
 //!
 //! Design (D-1397 discipline): a frozen, hashed clip spec in; deterministic
 //! playback decisions out. ONE filmstrip image carries every frame of
@@ -16,10 +37,12 @@
 //!   placeholder — NOT ADAPTED (see RECORD); the driver refuses the mode.
 //! The cursor is never an input to placement (C=1 on every placement).
 //!
-//! Capability detection is by protocol QUERY, not terminal name: the
-//! `probe` subcommand (and `play --exclusive` at startup) sends the
-//! spec's support query + `e=` feature queries + a mode-2026 DECRQM and
-//! reports the measured feature matrix. Inside tmux the driver requires
+//! Capability detection is the crate's `frontend::detect`, fed by
+//! protocol QUERY results, never by terminal name alone: the bridge
+//! writes the measured caps to the --caps file after collecting
+//! TermResponse replies; `play --exclusive` (and `probe`) measure
+//! the tty directly with the support query + `e=` feature queries +
+//! a mode-2026 DECRQM. Inside tmux the driver requires
 //! allow-passthrough and wraps output in the tmux DCS envelope, or
 //! abstains by name. Eviction is audible: placements carry q=1 (errors
 //! are NOT suppressed), and an ENOENT reply — forwarded by the bridge
@@ -36,7 +59,14 @@ use std::process::ExitCode;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-// ---------------------------------------------------------------- tmux + caps + raw tty (inserted by patch A)
+use sprite_overlay::backend::base64_encode;
+use sprite_overlay::frontend::{Decision, Frontend, Probe, detect};
+use sprite_overlay::json::Json;
+use sprite_overlay::layout;
+use sprite_overlay::model::Travel as ModelTravel;
+use sprite_overlay::sha::sha256_hex;
+
+// ---------------------------------------------------------------- tmux
 
 /// tmux passthrough state, resolved once per process: None = not in tmux,
 /// Some(true) = allow-passthrough on/all (wrap), Some(false) = off (abstain).
@@ -87,7 +117,10 @@ fn tmux_wrap_bytes(bytes: &[u8]) -> Vec<u8> {
 // Capability set, probed by query (kitty graphics-protocol feature queries,
 // DECRQM for mode 2026) — never inferred from the terminal's name. The same
 // struct is what the nvim bridge writes to the --caps file after collecting
-// TermResponse replies, and what `probe` prints.
+// TermResponse replies, and what `probe` prints. The play path feeds
+// `graphics` to the crate's detection layer as the probe's
+// kitty-graphics answer (see `decide_frontend`); the remaining fields
+// steer wire details only (mode-2026 sync wrap).
 
 #[derive(Debug, Clone, Default)]
 struct Caps {
@@ -133,21 +166,22 @@ impl Caps {
         }
         Ok(c)
     }
-    /// Fallback when no probe data exists (nvim mode without a caps file):
-    /// the environment-variable guess the stack shipped with. Playback of
-    /// the filmstrip needs only `graphics`; everything else stays off.
-    fn from_env_guess() -> Caps {
-        let term = env::var("TERM").unwrap_or_default();
-        let prog = env::var("TERM_PROGRAM").unwrap_or_default();
-        let graphics = term.contains("kitty")
-            || term.contains("ghostty")
-            || term.contains("wezterm")
-            || prog == "WezTerm";
-        Caps {
-            graphics,
-            ..Default::default()
-        }
-    }
+}
+
+/// The pre-convergence driver's environment guess, kept for the one
+/// path that has no measured caps at all (the bridge collected no
+/// TermResponse replies, so no --caps file exists): the TERM /
+/// TERM_PROGRAM name guess the stack shipped with. Playback of the
+/// filmstrip needs only `graphics`; everything else stays off. The
+/// guess reaches the crate's detection layer as the probe input of
+/// last resort — labelled as a guess here, never as a measurement.
+fn env_guess_graphics() -> bool {
+    let term = env::var("TERM").unwrap_or_default();
+    let prog = env::var("TERM_PROGRAM").unwrap_or_default();
+    term.contains("kitty")
+        || term.contains("ghostty")
+        || term.contains("wezterm")
+        || prog == "WezTerm"
 }
 
 /// Parse collected terminal replies into a Caps. `replies` is the raw byte
@@ -319,460 +353,15 @@ fn extract_gfx_replies(buf: &[u8]) -> (Vec<GfxReply>, Vec<u8>) {
     (out, buf[i.min(buf.len())..].to_vec())
 }
 
-// ---------------------------------------------------------------- SHA-256
-
-struct Sha256 {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buflen: usize,
-    total: u64,
+#[repr(C)]
+struct libc_pollfd {
+    fd: i32,
+    events: i16,
+    revents: i16,
 }
 
-const K256: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
-
-impl Sha256 {
-    fn new() -> Self {
-        Sha256 {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-                0x5be0cd19,
-            ],
-            buf: [0u8; 64],
-            buflen: 0,
-            total: 0,
-        }
-    }
-    fn block(&mut self, b: &[u8]) {
-        debug_assert_eq!(b.len(), 64);
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (
-            self.state[0],
-            self.state[1],
-            self.state[2],
-            self.state[3],
-            self.state[4],
-            self.state[5],
-            self.state[6],
-            self.state[7],
-        );
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K256[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
-    }
-    fn update(&mut self, mut data: &[u8]) {
-        self.total = self.total.wrapping_add(data.len() as u64);
-        if self.buflen > 0 {
-            let take = std::cmp::min(64 - self.buflen, data.len());
-            self.buf[self.buflen..self.buflen + take].copy_from_slice(&data[..take]);
-            self.buflen += take;
-            data = &data[take..];
-            if self.buflen == 64 {
-                let b = self.buf;
-                self.block(&b);
-                self.buflen = 0;
-            }
-        }
-        while data.len() >= 64 {
-            self.block(&data[..64]);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buflen = data.len();
-        }
-    }
-    fn finish(mut self) -> [u8; 32] {
-        let bits = self.total.wrapping_mul(8);
-        self.update(&[0x80]);
-        while self.buflen != 56 {
-            self.update(&[0]);
-        }
-        // buflen == 56: append length manually (update() would count it)
-        self.buf[56..64].copy_from_slice(&bits.to_be_bytes());
-        let b = self.buf;
-        self.block(&b);
-        let mut out = [0u8; 32];
-        for i in 0..8 {
-            out[4 * i..4 * i + 4].copy_from_slice(&self.state[i].to_be_bytes());
-        }
-        out
-    }
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(data);
-    let digest = h.finish();
-    let mut s = String::with_capacity(64);
-    for byte in digest {
-        s.push_str(&format!("{byte:02x}"));
-    }
-    s
-}
-
-// ---------------------------------------------------------------- base64
-
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        out.push(B64[(n >> 18) as usize & 63] as char);
-        out.push(B64[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            B64[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-// ---------------------------------------------------------------- JSON
-// Minimal JSON for our own spec format: bounded parser + canonical writer.
-// Canonical form: object keys sorted, no whitespace, numbers as integers.
-
-#[derive(Debug, Clone, PartialEq)]
-enum Json {
-    Null,
-    Bool(bool),
-    Int(i64),
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(Vec<(String, Json)>),
-}
-
-impl Json {
-    fn get(&self, key: &str) -> Option<&Json> {
-        match self {
-            Json::Obj(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-    fn as_int(&self) -> Option<i64> {
-        match self {
-            Json::Int(n) => Some(*n),
-            _ => None,
-        }
-    }
-    fn as_arr(&self) -> Option<&Vec<Json>> {
-        match self {
-            Json::Arr(a) => Some(a),
-            _ => None,
-        }
-    }
-    fn canonical(&self) -> String {
-        let mut s = String::new();
-        self.write_canonical(&mut s);
-        s
-    }
-    fn write_canonical(&self, out: &mut String) {
-        match self {
-            Json::Null => out.push_str("null"),
-            Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Json::Int(n) => out.push_str(&n.to_string()),
-            Json::Str(s) => write_json_string(out, s),
-            Json::Arr(items) => {
-                out.push('[');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    item.write_canonical(out);
-                }
-                out.push(']');
-            }
-            Json::Obj(pairs) => {
-                let mut sorted: Vec<&(String, Json)> = pairs.iter().collect();
-                sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                out.push('{');
-                for (i, (k, v)) in sorted.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    write_json_string(out, k);
-                    out.push(':');
-                    v.write_canonical(out);
-                }
-                out.push('}');
-            }
-        }
-    }
-}
-
-fn write_json_string(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn parse(text: &'a str) -> Result<Json, String> {
-        let mut p = JsonParser {
-            bytes: text.as_bytes(),
-            pos: 0,
-        };
-        p.skip_ws();
-        let v = p.value()?;
-        p.skip_ws();
-        if p.pos != p.bytes.len() {
-            return Err(format!("trailing data at byte {}", p.pos));
-        }
-        Ok(v)
-    }
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
-        {
-            self.pos += 1;
-        }
-    }
-    fn peek(&self) -> Result<u8, String> {
-        self.bytes
-            .get(self.pos)
-            .copied()
-            .ok_or_else(|| "unexpected end of input".to_string())
-    }
-    fn value(&mut self) -> Result<Json, String> {
-        match self.peek()? {
-            b'{' => {
-                self.pos += 1;
-                let mut pairs = Vec::new();
-                self.skip_ws();
-                if self.peek()? == b'}' {
-                    self.pos += 1;
-                    return Ok(Json::Obj(pairs));
-                }
-                loop {
-                    self.skip_ws();
-                    let key = match self.value()? {
-                        Json::Str(s) => s,
-                        _ => return Err("object key must be a string".into()),
-                    };
-                    self.skip_ws();
-                    if self.peek()? != b':' {
-                        return Err("expected ':' in object".into());
-                    }
-                    self.pos += 1;
-                    self.skip_ws();
-                    let val = self.value()?;
-                    pairs.push((key, val));
-                    self.skip_ws();
-                    match self.peek()? {
-                        b',' => self.pos += 1,
-                        b'}' => {
-                            self.pos += 1;
-                            return Ok(Json::Obj(pairs));
-                        }
-                        c => return Err(format!("expected ',' or '}}', got '{}'", c as char)),
-                    }
-                }
-            }
-            b'[' => {
-                self.pos += 1;
-                let mut items = Vec::new();
-                self.skip_ws();
-                if self.peek()? == b']' {
-                    self.pos += 1;
-                    return Ok(Json::Arr(items));
-                }
-                loop {
-                    self.skip_ws();
-                    items.push(self.value()?);
-                    self.skip_ws();
-                    match self.peek()? {
-                        b',' => self.pos += 1,
-                        b']' => {
-                            self.pos += 1;
-                            return Ok(Json::Arr(items));
-                        }
-                        c => return Err(format!("expected ',' or ']', got '{}'", c as char)),
-                    }
-                }
-            }
-            b'"' => Ok(Json::Str(self.string()?)),
-            b't' => {
-                self.literal("true")?;
-                Ok(Json::Bool(true))
-            }
-            b'f' => {
-                self.literal("false")?;
-                Ok(Json::Bool(false))
-            }
-            b'n' => {
-                self.literal("null")?;
-                Ok(Json::Null)
-            }
-            b'-' | b'0'..=b'9' => self.number(),
-            c => Err(format!("unexpected character '{}'", c as char)),
-        }
-    }
-    fn literal(&mut self, lit: &str) -> Result<(), String> {
-        if self.bytes.len() - self.pos >= lit.len()
-            && &self.bytes[self.pos..self.pos + lit.len()] == lit.as_bytes()
-        {
-            self.pos += lit.len();
-            Ok(())
-        } else {
-            Err(format!("invalid literal, expected {lit}"))
-        }
-    }
-    fn number(&mut self) -> Result<Json, String> {
-        let start = self.pos;
-        if self.peek()? == b'-' {
-            self.pos += 1;
-        }
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-            self.pos += 1;
-        }
-        if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'.' | b'e' | b'E') {
-            return Err("non-integer numbers are not part of sprite-clip/1".into());
-        }
-        let text = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "bad number")?;
-        text.parse::<i64>()
-            .map(Json::Int)
-            .map_err(|_| format!("bad integer '{text}'"))
-    }
-    fn string(&mut self) -> Result<String, String> {
-        if self.peek()? != b'"' {
-            return Err("expected string".into());
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        loop {
-            let b = self.peek()?;
-            self.pos += 1;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let esc = self.peek()?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'u' => {
-                            if self.pos + 4 > self.bytes.len() {
-                                return Err("truncated \\u escape".into());
-                            }
-                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .map_err(|_| "bad \\u escape")?;
-                            let cp = u32::from_str_radix(hex, 16).map_err(|_| "bad \\u escape")?;
-                            self.pos += 4;
-                            out.push(char::from_u32(cp).ok_or("bad \\u codepoint")?);
-                        }
-                        _ => return Err("bad escape".into()),
-                    }
-                }
-                _ => {
-                    // copy the full UTF-8 sequence for this byte's char
-                    let start = self.pos - 1;
-                    let len = utf8_len(self.bytes[start]);
-                    if start + len > self.bytes.len() {
-                        return Err("truncated UTF-8".into());
-                    }
-                    let s = std::str::from_utf8(&self.bytes[start..start + len])
-                        .map_err(|_| "invalid UTF-8 in string")?;
-                    out.push_str(s);
-                    self.pos = start + len;
-                }
-            }
-        }
-    }
-}
-
-fn utf8_len(first: u8) -> usize {
-    if first < 0x80 {
-        1
-    } else if first >> 5 == 0b110 {
-        2
-    } else if first >> 4 == 0b1110 {
-        3
-    } else {
-        4
-    }
+unsafe extern "C" {
+    fn poll(fds: *mut libc_pollfd, nfds: u64, timeout: i32) -> i32;
 }
 
 // ---------------------------------------------------------------- spec
@@ -786,6 +375,13 @@ fn utf8_len(first: u8) -> usize {
 // cure. One combined strip instead of the prototype's per-direction
 // strips: a turn is then just a frame-index change — no image swap,
 // no placement delete.)
+//
+// Parsing, canonicalisation, and hashing are the crate's (`json`,
+// `sha`): the freeze surface is the crate's canonical JSON, byte for
+// byte the form the pre-convergence driver's own writer produced
+// (sorted keys, compact, the same string-escaping table) — the walk
+// fixture's freeze, minted before the convergence, still verifies
+// (pinned by the test module below).
 
 #[derive(Debug, Clone)]
 struct Strip {
@@ -855,7 +451,7 @@ fn png_dims(bytes: &[u8]) -> Result<(i64, i64), String> {
 fn load_spec(path: &Path) -> Result<Spec, String> {
     let text = fs::read_to_string(path)
         .map_err(|e| format!("cannot read spec {}: {e}", path.display()))?;
-    let root = JsonParser::parse(&text).map_err(|e| spec_error(format!("JSON: {e}")))?;
+    let root = sprite_overlay::json::parse(&text).map_err(|e| spec_error(format!("JSON: {e}")))?;
     if root.get("format").and_then(Json::as_str) != Some("sprite-clip/2") {
         return Err(spec_error(
             "format must be \"sprite-clip/2\" (sprite-clip/1 was superseded by the filmstrip format)",
@@ -872,15 +468,12 @@ fn load_spec(path: &Path) -> Result<Spec, String> {
         .ok_or_else(|| spec_error("spec carries no freeze block; run `sprite-surface freeze`"))?
         .to_string();
     // canonical: root without `freeze`
-    let mut pairs: Vec<(String, Json)> = Vec::new();
-    if let Json::Obj(orig) = &root {
-        for (k, v) in orig {
-            if k != "freeze" {
-                pairs.push((k.clone(), v.clone()));
-            }
-        }
-    }
-    let canonical = Json::Obj(pairs).canonical();
+    let mut map = root
+        .as_obj()
+        .ok_or_else(|| spec_error("spec root is not an object"))?
+        .clone();
+    map.remove("freeze");
+    let canonical = Json::Obj(map).canonical();
 
     let sj = root
         .get("strip")
@@ -1051,6 +644,10 @@ fn list_pngs(dir: &Path) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
+fn json_obj(pairs: Vec<(&str, Json)>) -> Json {
+    Json::Obj(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
 fn convert(
     out: &Path,
     name: &str,
@@ -1086,10 +683,10 @@ fn convert(
             next_idx += 1;
             all_frames.push(dir.join(f));
         }
-        clips_json.push(Json::Obj(vec![
-            ("frame_ms".into(), Json::Int(frame_ms)),
-            ("frames".into(), Json::Arr(idxs)),
-            ("name".into(), Json::Str(clip_name.clone())),
+        clips_json.push(json_obj(vec![
+            ("frame_ms", Json::Int(frame_ms)),
+            ("frames", Json::Arr(idxs)),
+            ("name", Json::Str(clip_name.clone())),
         ]));
     }
     let strip_name = format!("{name}_strip.png");
@@ -1140,43 +737,43 @@ fn convert(
     } else {
         (clip_dirs[0].0.clone(), clip_dirs[0].0.clone())
     };
-    let root = Json::Obj(vec![
-        ("clips".into(), Json::Arr(clips_json)),
-        ("format".into(), Json::Str("sprite-clip/2".into())),
-        ("name".into(), Json::Str(name.into())),
+    let root = json_obj(vec![
+        ("clips", Json::Arr(clips_json)),
+        ("format", Json::Str("sprite-clip/2".into())),
+        ("name", Json::Str(name.into())),
         (
-            "strip".into(),
-            Json::Obj(vec![
-                ("file".into(), Json::Str(strip_name)),
-                ("frame_h".into(), Json::Int(fh)),
-                ("frame_w".into(), Json::Int(fw)),
-                ("image_number".into(), Json::Int(77)),
-                ("sha256".into(), Json::Str(strip_hash)),
+            "strip",
+            json_obj(vec![
+                ("file", Json::Str(strip_name)),
+                ("frame_h", Json::Int(fh)),
+                ("frame_w", Json::Int(fw)),
+                ("image_number", Json::Int(77)),
+                ("sha256", Json::Str(strip_hash)),
             ]),
         ),
         (
-            "travel".into(),
-            Json::Obj(vec![
-                ("cells_per_tick".into(), Json::Int(1)),
-                ("corridor_cols".into(), Json::Int(40)),
-                ("every_n_ticks".into(), Json::Int(2)),
-                ("left_clip".into(), Json::Str(left)),
-                ("right_clip".into(), Json::Str(right)),
-                ("start_offset".into(), Json::Int(0)),
-                ("tick_ms".into(), Json::Int(100)),
+            "travel",
+            json_obj(vec![
+                ("cells_per_tick", Json::Int(1)),
+                ("corridor_cols", Json::Int(40)),
+                ("every_n_ticks", Json::Int(2)),
+                ("left_clip", Json::Str(left)),
+                ("right_clip", Json::Str(right)),
+                ("start_offset", Json::Int(0)),
+                ("tick_ms", Json::Int(100)),
             ]),
         ),
     ]);
     let freeze = sha256_hex(root.canonical().as_bytes());
-    let mut pairs = match root {
-        Json::Obj(p) => p,
+    let mut map = match root {
+        Json::Obj(m) => m,
         _ => unreachable!(),
     };
-    pairs.push((
-        "freeze".into(),
-        Json::Obj(vec![("sha256".into(), Json::Str(freeze.clone()))]),
-    ));
-    fs::write(out, Json::Obj(pairs).canonical() + "\n").map_err(|e| e.to_string())?;
+    map.insert(
+        "freeze".to_string(),
+        json_obj(vec![("sha256", Json::Str(freeze.clone()))]),
+    );
+    fs::write(out, Json::Obj(map).canonical() + "\n").map_err(|e| e.to_string())?;
     Ok(freeze)
 }
 
@@ -1225,7 +822,6 @@ impl Kitty {
     /// driver owns the tty and is the only reader). Returns every
     /// complete graphics reply received since the last call.
     fn drain_replies(&mut self) -> Vec<GfxReply> {
-        use std::os::unix::io::AsRawFd;
         let fd = self.tty.as_raw_fd();
         let mut out = Vec::new();
         let mut buf = [0u8; 512];
@@ -1316,7 +912,7 @@ impl Kitty {
     /// command (~70 bytes) is the entire hot path: frame changes,
     /// travel steps, and turns are all re-places. `off_px` is the
     /// sub-cell offset within the first cell, carried by the kitty
-    /// X=/Y= keys and emitted only when non-zero (cure #1 port), so
+    /// X=/Y= keys and emitted only when non-zero (cure #1), so
     /// a cell-aligned placement is byte-identical to the pre-cure
     /// wire form.
     #[allow(clippy::too_many_arguments)] // protocol placement is one flat key set
@@ -1419,40 +1015,37 @@ struct Anchor {
     cols: i64,
 }
 
-/// Triangle-wave travel over the corridor, evaluated in PIXEL space
-/// (sprite-overlay cure #1, ported 2026-12-19): the distance is the
-/// whole product `tick x cells_per_tick x cell_w / every_n_ticks`
-/// under one integer division, so the position is a pure function of
-/// the tick (D-1397 determinism) that advances in sub-cell steps
-/// instead of dwelling a whole cell per step. Returns the travel
-/// position in pixels (start_offset included) and the direction slot
-/// (0 = walking right, 1 = walking left). Average speed, cell
-/// trajectory, and wave period are unchanged from the pre-cure cell
-/// form; only the quantisation is gone.
-fn travel_at_px(travel: &Travel, sprite_cols: i64, tick: u64, cell_w: i64) -> (i64, usize) {
-    let span_px = (travel.corridor_cols - sprite_cols).max(0) * cell_w.max(1);
-    let start_px = travel.start_offset * cell_w.max(1);
-    if span_px == 0 || travel.every_n_ticks <= 0 {
-        return (start_px, 0);
-    }
-    let cpt = travel.cells_per_tick.max(1);
-    let dist = (tick as i64 * cpt * cell_w.max(1)) / travel.every_n_ticks;
-    let period = 2 * span_px;
-    let phase = dist.rem_euclid(period);
-    if phase <= span_px {
-        (start_px + phase, 0)
-    } else {
-        (start_px + (period - phase), 1)
-    }
-}
-
 /// The travel position split as the wire needs it: the containing
 /// cell (offset from the anchor column) and the sub-cell remainder
 /// in pixels — the euclid split the kitty `X=` key carries (the
 /// protocol requires the offset to be smaller than the cell it
 /// offsets within; the split guarantees it).
+///
+/// The position itself is the crate's `layout::travel_at_px`
+/// (sprite-overlay cure #1, the single implementation since the
+/// convergence): the triangle wave evaluated in PIXEL space — the
+/// distance is the whole product `tick x cells_per_tick x cell_w /
+/// every_n_ticks` under one integer division, so the position is a
+/// pure function of the tick (D-1397 determinism) that advances in
+/// sub-cell steps instead of dwelling a whole cell per step. Average
+/// speed, cell trajectory, and wave period are the pre-cure cell
+/// form's; only the quantisation is gone.
 fn travel_col_off(travel: &Travel, sprite_cols: i64, tick: u64, cell_w: i64) -> (i64, i64, usize) {
-    let (px, dir) = travel_at_px(travel, sprite_cols, tick, cell_w);
+    if travel.every_n_ticks <= 0 {
+        // The crate's evaluator treats every_n_ticks == 0 as "no
+        // travel clock"; a negative value is a malformed spec the
+        // pre-convergence driver also answered with the start
+        // position. Keep that answer.
+        return (travel.start_offset, 0, 0);
+    }
+    let t = ModelTravel {
+        tick_ms: travel.tick_ms.max(0) as u64,
+        cells_per_tick: travel.cells_per_tick,
+        every_n_ticks: travel.every_n_ticks as u64,
+        corridor_cols: travel.corridor_cols,
+        start_offset: travel.start_offset,
+    };
+    let (px, dir) = layout::travel_at_px(&t, sprite_cols, tick, cell_w);
     let cw = cell_w.max(1);
     (px.div_euclid(cw), px.rem_euclid(cw), dir)
 }
@@ -1480,8 +1073,9 @@ impl Log {
     }
 }
 
-// TIOCGWINSZ via libc ioctl (no libc crate; the poll FFI below is the
-// same pattern). Used only for the abstention checks.
+// TIOCGWINSZ via libc ioctl (no libc crate; the poll FFI above is the
+// same pattern). Used for the abstention checks, the cell geometry,
+// and the detection probe's pixel geometry.
 #[repr(C)]
 struct Winsize {
     ws_row: u16,
@@ -1494,6 +1088,22 @@ unsafe extern "C" {
     fn ioctl(fd: i32, request: i64, ...) -> i32;
 }
 
+fn winsize(tty_path: &str) -> Option<Winsize> {
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(tty_path)
+        .ok()?;
+    let mut ws = Winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let rc = unsafe { ioctl(f.as_raw_fd(), 0x5413, &mut ws as *mut Winsize) };
+    if rc != 0 { None } else { Some(ws) }
+}
+
 /// Abstention gate (diagnosis v3.1, requirement 6 + 4): a non-terminal
 /// front-end must get NO graphics bytes and a clean, named refusal -
 /// never an assertion, never cursor-motion spam.
@@ -1503,23 +1113,19 @@ unsafe extern "C" {
 /// terminal reports 0x0 pixel geometry (the nested-Neovide degeneration
 /// signature). Returns Some(reason) to abstain, None to proceed.
 fn abstain_reason(tty_path: &str) -> Option<String> {
-    use std::os::unix::io::AsRawFd;
-    let f = match fs::OpenOptions::new().read(true).write(true).open(tty_path) {
-        Ok(f) => f,
-        Err(e) => return Some(format!("cannot open tty {tty_path}: {e}")),
+    let ws = match winsize(tty_path) {
+        Some(ws) => ws,
+        None => {
+            // distinguish "cannot open" from "not a terminal" in the
+            // reason, as the pre-convergence gate did
+            return match fs::OpenOptions::new().read(true).write(true).open(tty_path) {
+                Ok(_) => Some(format!(
+                    "{tty_path} is not a terminal (TIOCGWINSZ failed) - no graphics channel; abstaining"
+                )),
+                Err(e) => Some(format!("cannot open tty {tty_path}: {e}")),
+            };
+        }
     };
-    let mut ws = Winsize {
-        ws_row: 0,
-        ws_col: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let rc = unsafe { ioctl(f.as_raw_fd(), 0x5413, &mut ws as *mut Winsize) };
-    if rc != 0 {
-        return Some(format!(
-            "{tty_path} is not a terminal (TIOCGWINSZ failed) - no graphics channel; abstaining"
-        ));
-    }
     if ws.ws_xpixel == 0 || ws.ws_ypixel == 0 {
         return Some(format!(
             "tty pixel geometry is {}x{} - the non-terminal front-end signature; abstaining",
@@ -1535,25 +1141,42 @@ fn abstain_reason(tty_path: &str) -> Option<String> {
 /// keeps whole-cell travel (the pre-cure behaviour) and logs the
 /// fallback by name.
 fn cell_px(tty_path: &str) -> Option<(i64, i64)> {
-    use std::os::unix::io::AsRawFd;
-    let f = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(tty_path)
-        .ok()?;
-    let mut ws = Winsize {
-        ws_row: 0,
-        ws_col: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let rc = unsafe { ioctl(f.as_raw_fd(), 0x5413, &mut ws as *mut Winsize) };
-    if rc != 0 || ws.ws_col == 0 || ws.ws_row == 0 || ws.ws_xpixel == 0 || ws.ws_ypixel == 0 {
+    let ws = winsize(tty_path)?;
+    if ws.ws_col == 0 || ws.ws_row == 0 || ws.ws_xpixel == 0 || ws.ws_ypixel == 0 {
         return None;
     }
     let w = (ws.ws_xpixel / ws.ws_col) as i64;
     let h = (ws.ws_ypixel / ws.ws_row) as i64;
     if w <= 0 || h <= 0 { None } else { Some((w, h)) }
+}
+
+/// The front-end decision for the play path: the crate's detection
+/// layer (`frontend::detect`) over a probe built from the seam's own
+/// observations — the measured caps' graphics answer (bridge caps
+/// file or the exclusive self-probe) as the probe's kitty-graphics
+/// result, the tty's pixel geometry, and the environment's terminal
+/// names for the unprobed fallback. Only the kitty-graphics class is
+/// a seam route: a sixel decision (foot's fallback class, reachable
+/// only when no probe result exists) abstains by name, per the fold
+/// disposition that the sixel fallback does NOT fold into periscope
+/// and stays a sprite-surface seat artefact. Returns the decision;
+/// the caller logs and acts on it.
+fn decide_frontend(tty_path: &str, kitty_graphics: Option<bool>) -> Decision {
+    let (pw, ph) = winsize(tty_path)
+        .map(|ws| (ws.ws_xpixel as u32, ws.ws_ypixel as u32))
+        .unwrap_or((0, 0));
+    let probe = Probe {
+        // abstain_reason has already proven the tty is a terminal
+        // with nonzero pixel geometry before this is called
+        stdout_is_tty: true,
+        inside_editor_terminal: false,
+        term: env::var("TERM").unwrap_or_default(),
+        term_program: env::var("TERM_PROGRAM").unwrap_or_default(),
+        pixel_width: pw,
+        pixel_height: ph,
+        kitty_graphics,
+    };
+    detect(&probe)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1592,7 +1215,7 @@ fn run_play(
         return Ok(());
     }
 
-    // Cell geometry for sub-cell travel (cure #1 port): measured
+    // Cell geometry for sub-cell travel (cure #1): measured
     // once from the tty; travel is a pure function of the tick and
     // this size for the whole run.
     let (cell_w, _) = match cell_px(tty_path) {
@@ -1683,11 +1306,16 @@ fn run_play(
     // Capabilities come from probing, never from the terminal's name:
     // --caps file (written by the bridge from TermResponse replies),
     // or a self-probe in --exclusive mode (the driver owns the tty),
-    // or - last resort - the environment guess.
+    // or - last resort - the environment guess. The measured (or
+    // guessed) graphics answer feeds the crate's detection layer,
+    // which owns the proceed/abstain decision (see decide_frontend).
     let mut _raw_guard: Option<RawGuard> = None;
     let mut caps = match caps_path {
         Some(p) => Caps::from_file(p)?,
-        None => Caps::from_env_guess(),
+        None => Caps {
+            graphics: env_guess_graphics(),
+            ..Default::default()
+        },
     };
     if exclusive {
         _raw_guard = RawGuard::new(kitty.tty.as_raw_fd());
@@ -1697,11 +1325,23 @@ fn run_play(
         caps = probe_tty(&mut kitty.tty, 700)?;
     }
     log.line(&caps.line());
-    if !caps.graphics {
-        let reason = "graphics=false (kitty graphics protocol not confirmed by probe) - abstaining";
-        log.line(&format!("ABSTAIN {reason}"));
-        eprintln!("sprite-surface: ABSTAIN {reason}");
-        return Ok(());
+    match decide_frontend(tty_path, Some(caps.graphics)) {
+        Decision::Proceed(Frontend::KittyGraphics) => {}
+        Decision::Proceed(Frontend::Sixel) => {
+            // Unreachable with a caps source resolved (every seam
+            // path carries a probe result or the labelled guess);
+            // kept so the class decision has a named seam answer:
+            // the sixel fallback does not fold (fold disposition).
+            let reason = "front-end class is sixel (foot fallback): the seam carries no sixel route - the sixel fallback stays a sprite-surface seat artefact (fold disposition, 2026-12-19)";
+            log.line(&format!("ABSTAIN {reason}"));
+            eprintln!("sprite-surface: ABSTAIN {reason}");
+            return Ok(());
+        }
+        Decision::Abstain(reason) => {
+            log.line(&format!("ABSTAIN {reason}"));
+            eprintln!("sprite-surface: ABSTAIN {reason}");
+            return Ok(());
+        }
     }
     let strip_bytes =
         fs::read(spec.dir.join(&spec.strip.file)).map_err(|e| format!("cannot read strip: {e}"))?;
@@ -2023,17 +1663,6 @@ fn run_probe(tty_path: &str) -> Result<String, String> {
     Ok(caps.line())
 }
 
-#[repr(C)]
-struct libc_pollfd {
-    fd: i32,
-    events: i16,
-    revents: i16,
-}
-
-unsafe extern "C" {
-    fn poll(fds: *mut libc_pollfd, nfds: u64, timeout: i32) -> i32;
-}
-
 // ---------------------------------------------------------------- main
 
 fn usage() -> &'static str {
@@ -2083,7 +1712,7 @@ fn main() -> ExitCode {
         Some("freeze") => {
             let path = Path::new(&args[1]);
             let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-            let mut root = JsonParser::parse(&text).map_err(|e| e.to_string())?;
+            let mut root = sprite_overlay::json::parse(&text).map_err(|e| e.to_string())?;
             let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
             // refresh the strip hash from the strip bytes, then freeze
             let strip_file = root
@@ -2094,31 +1723,21 @@ fn main() -> ExitCode {
                 .to_string();
             let strip_bytes = fs::read(dir.join(&strip_file)).map_err(|e| e.to_string())?;
             let strip_hash = sha256_hex(&strip_bytes);
-            if let Json::Obj(pairs) = &mut root {
-                for (k, v) in pairs.iter_mut() {
-                    if k == "strip"
-                        && let Json::Obj(sp) = v
-                    {
-                        sp.retain(|(kk, _)| kk != "sha256");
-                        sp.push(("sha256".into(), Json::Str(strip_hash.clone())));
-                    }
-                }
+            if let Json::Obj(map) = &mut root
+                && let Some(Json::Obj(strip)) = map.get_mut("strip")
+            {
+                strip.insert("sha256".to_string(), Json::Str(strip_hash));
             }
-            let mut pairs: Vec<(String, Json)> = Vec::new();
-            if let Json::Obj(orig) = &root {
-                for (k, v) in orig {
-                    if k != "freeze" {
-                        pairs.push((k.clone(), v.clone()));
-                    }
-                }
-            }
-            let hash = sha256_hex(Json::Obj(pairs).canonical().as_bytes());
-            if let Json::Obj(pairs) = &mut root {
-                pairs.retain(|(k, _)| k != "freeze");
-                pairs.push((
-                    "freeze".into(),
-                    Json::Obj(vec![("sha256".into(), Json::Str(hash.clone()))]),
-                ));
+            let hash = {
+                let mut map = root.as_obj().cloned().ok_or("spec root is not an object")?;
+                map.remove("freeze");
+                sha256_hex(Json::Obj(map).canonical().as_bytes())
+            };
+            if let Json::Obj(map) = &mut root {
+                map.insert(
+                    "freeze".to_string(),
+                    json_obj(vec![("sha256", Json::Str(hash.clone()))]),
+                );
             }
             fs::write(path, root.canonical() + "\n").map_err(|e| e.to_string())?;
             Ok(format!("froze {hash}"))
@@ -2196,32 +1815,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sha256_known_vectors() {
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        let long = vec![b'a'; 1_000_000];
-        assert_eq!(
-            sha256_hex(&long),
-            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
-        );
-    }
-
-    #[test]
-    fn base64_vectors() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert_eq!(base64_encode(b"foobarbaz"), "Zm9vYmFyYmF6");
-    }
-
-    #[test]
     fn travel_triangle_wave() {
         let t = Travel {
             tick_ms: 100,
@@ -2234,24 +1827,30 @@ mod tests {
         };
         // sprite 30 cols wide -> span 10 cells = 100 px at 10 px
         // cells; the pixel form walks the same triangle the cell
-        // form did (0..100 px rising, then falling)
-        assert_eq!(travel_at_px(&t, 30, 0, 10), (0, 0));
-        assert_eq!(travel_at_px(&t, 30, 20, 10), (100, 0));
-        assert_eq!(travel_at_px(&t, 30, 22, 10), (90, 1));
-        assert_eq!(travel_at_px(&t, 30, 40, 10), (0, 0));
+        // form did (0..100 px rising, then falling). Asserted here
+        // through the seam's split (containing cell, sub-cell
+        // remainder, direction) over the crate's travel_at_px.
+        assert_eq!(travel_col_off(&t, 30, 0, 10), (0, 0, 0));
+        assert_eq!(travel_col_off(&t, 30, 20, 10), (10, 0, 0));
+        assert_eq!(travel_col_off(&t, 30, 22, 10), (9, 0, 1));
+        assert_eq!(travel_col_off(&t, 30, 40, 10), (0, 0, 0));
         // sub-cell steps: one tick is half a cell at this rate,
         // where the cell form dwelled two ticks per step
-        assert_eq!(travel_at_px(&t, 30, 1, 10), (5, 0));
-        assert_eq!(travel_at_px(&t, 30, 3, 10), (15, 0));
-        // the euclid split: containing cell + remainder for the X= key
         assert_eq!(travel_col_off(&t, 30, 1, 10), (0, 5, 0));
         assert_eq!(travel_col_off(&t, 30, 2, 10), (1, 0, 0));
         assert_eq!(travel_col_off(&t, 30, 3, 10), (1, 5, 0));
         // twin-run determinism: same tick, same decision
         assert_eq!(
-            travel_at_px(&t, 30, 12345, 10),
-            travel_at_px(&t, 30, 12345, 10)
+            travel_col_off(&t, 30, 12345, 10),
+            travel_col_off(&t, 30, 12345, 10)
         );
+        // a malformed travel clock keeps the pre-convergence answer:
+        // the start position, no motion
+        let mut bad = t.clone();
+        bad.every_n_ticks = 0;
+        assert_eq!(travel_col_off(&bad, 30, 7, 10), (0, 0, 0));
+        bad.every_n_ticks = -2;
+        assert_eq!(travel_col_off(&bad, 30, 7, 10), (0, 0, 0));
     }
 
     #[test]
@@ -2264,7 +1863,9 @@ mod tests {
         // of the tick alone, one step per tick at frame_ms ==
         // tick_ms). The stream below is built from the same three
         // decisions the loop makes per tick (travel_col_off,
-        // clip_frame, the PLACE line's own fields).
+        // clip_frame, the PLACE line's own fields). Since the
+        // convergence, travel_col_off is the crate's evaluator; this
+        // test is what keeps the seam's stream pinned to it.
         let travel = Travel {
             tick_ms: 100,
             cells_per_tick: 1,
@@ -2377,8 +1978,119 @@ mod tests {
     }
 
     #[test]
-    fn json_roundtrip_canonical() {
-        let v = JsonParser::parse("{\"b\":1,\"a\":[1,2,{\"z\":\"x\"}]}").unwrap();
-        assert_eq!(v.canonical(), "{\"a\":[1,2,{\"z\":\"x\"}],\"b\":1}");
+    fn walk_fixture_freeze_verifies_through_the_crate() {
+        // The convergence's compatibility proof: the walk fixture's
+        // spec was frozen on 2026-12-19 by the pre-convergence
+        // driver's own JSON/SHA-256 code. Recomputed here through
+        // the crate's `json` canonical writer and `sha` — the freeze
+        // must still verify, and the parsed root must re-serialise
+        // to the fixture's exact bytes.
+        const FIXTURE: &str = r#"{"clips":[{"frame_ms":100,"frames":[0,1,2,3,4,5,6,7],"name":"walk_r"},{"frame_ms":100,"frames":[8,9,10,11,12,13,14,15],"name":"walk_l"}],"format":"sprite-clip/2","freeze":{"sha256":"6dd149ad1e031d7518dcaf56a16805792c43eb06af3a4324c4e9e67da75df3db"},"name":"walk","strip":{"file":"walk_strip.png","frame_h":356,"frame_w":280,"image_number":77,"sha256":"d88c7dd6bf4805da675395a565bc92bddc0c084795ba3ef6892c3454755338f1"},"travel":{"cells_per_tick":1,"corridor_cols":40,"every_n_ticks":2,"left_clip":"walk_l","right_clip":"walk_r","start_offset":0,"tick_ms":100}}"#;
+        let root = sprite_overlay::json::parse(FIXTURE).expect("fixture parses");
+        assert_eq!(root.canonical(), FIXTURE, "canonical round-trip");
+        let freeze = root
+            .get("freeze")
+            .and_then(|f| f.get("sha256"))
+            .and_then(Json::as_str)
+            .expect("freeze present")
+            .to_string();
+        let mut map = root.as_obj().expect("object root").clone();
+        map.remove("freeze");
+        assert_eq!(sha256_hex(Json::Obj(map).canonical().as_bytes()), freeze);
+    }
+
+    #[test]
+    fn synthetic_spec_loads_and_verifies() {
+        // A spec minted in-test (the convert path's own construction)
+        // loads and verifies end to end: geometry agreement, freeze,
+        // strip hash. The strip is a minimal PNG header — load_spec
+        // reads IHDR geometry and hashes bytes; it never decodes.
+        let dir =
+            std::env::temp_dir().join(format!("sprite-surface-spec-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut strip = Vec::new();
+        strip.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        strip.extend_from_slice(&13u32.to_be_bytes());
+        strip.extend_from_slice(b"IHDR");
+        strip.extend_from_slice(&1120u32.to_be_bytes()); // 4 frames x 280
+        strip.extend_from_slice(&356u32.to_be_bytes());
+        strip.extend_from_slice(&[8, 6, 0, 0, 0]);
+        strip.extend_from_slice(&[0u8; 64]);
+        fs::write(dir.join("synth_strip.png"), &strip).unwrap();
+        let strip_hash = sha256_hex(&strip);
+        let root = json_obj(vec![
+            (
+                "clips",
+                Json::Arr(vec![
+                    json_obj(vec![
+                        ("frame_ms", Json::Int(100)),
+                        ("frames", Json::Arr(vec![Json::Int(0), Json::Int(1)])),
+                        ("name", Json::Str("walk_r".into())),
+                    ]),
+                    json_obj(vec![
+                        ("frame_ms", Json::Int(100)),
+                        ("frames", Json::Arr(vec![Json::Int(2), Json::Int(3)])),
+                        ("name", Json::Str("walk_l".into())),
+                    ]),
+                ]),
+            ),
+            ("format", Json::Str("sprite-clip/2".into())),
+            ("name", Json::Str("synth".into())),
+            (
+                "strip",
+                json_obj(vec![
+                    ("file", Json::Str("synth_strip.png".into())),
+                    ("frame_h", Json::Int(356)),
+                    ("frame_w", Json::Int(280)),
+                    ("image_number", Json::Int(77)),
+                    ("sha256", Json::Str(strip_hash)),
+                ]),
+            ),
+            (
+                "travel",
+                json_obj(vec![
+                    ("cells_per_tick", Json::Int(1)),
+                    ("corridor_cols", Json::Int(40)),
+                    ("every_n_ticks", Json::Int(2)),
+                    ("left_clip", Json::Str("walk_l".into())),
+                    ("right_clip", Json::Str("walk_r".into())),
+                    ("start_offset", Json::Int(0)),
+                    ("tick_ms", Json::Int(100)),
+                ]),
+            ),
+        ]);
+        let freeze = sha256_hex(root.canonical().as_bytes());
+        let mut map = match root {
+            Json::Obj(m) => m,
+            _ => unreachable!(),
+        };
+        map.insert(
+            "freeze".to_string(),
+            json_obj(vec![("sha256", Json::Str(freeze.clone()))]),
+        );
+        let spec_path = dir.join("synth.sprite-clip.json");
+        fs::write(&spec_path, Json::Obj(map).canonical() + "\n").unwrap();
+        let spec = load_spec(&spec_path).expect("synthetic spec loads");
+        verify_freeze(&spec).expect("synthetic spec verifies");
+        assert_eq!(spec.freeze, freeze);
+        assert_eq!(spec.clips.len(), 2);
+        assert_eq!(spec.strip.image_number, 77);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frontend_decision_abstains_without_a_terminal() {
+        // /dev/null has no winsize: the probe carries 0 geometry and
+        // the crate's detection abstains — the play path turns this
+        // into the named ABSTAIN outcome, with zero bytes written.
+        assert!(matches!(
+            decide_frontend("/dev/null", Some(true)),
+            Decision::Abstain(_)
+        ));
+        assert!(matches!(
+            decide_frontend("/dev/null", Some(false)),
+            Decision::Abstain(_)
+        ));
     }
 }

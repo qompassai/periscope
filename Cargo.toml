@@ -1,6 +1,6 @@
 [package]
 name = "periscope-mcp"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "MCP server that brokers into a Neovim instance running the user's own config, exposing its LSP clients, formatter/linter registries, DAP setup, and more as MCP tools."
 license = "Apache-2.0"
@@ -16,15 +16,15 @@ path = "src/lib.rs"
 name = "periscope"
 path = "src/main.rs"
 
-# The sprite-surface driver, folded in as a sidecar binary
-# (2026-12-19): installed beside the broker (the install layout is
-# /opt/periscope/bin/sprite-surface) and driven by the sprite
-# family's bridge over its line-socket contract. It keeps its own
-# CLI for hand use. The file itself carries its fold provenance and
-# its original MIT terms; the rest of the package is Apache-2.0.
-[[bin]]
-name = "sprite-surface"
-path = "src/bin/sprite-surface.rs"
+[workspace]
+# The sprite-overlay crate (crates/sprite-overlay, MIT) folded in
+# with the sprite family: since the 2026-12-20 convergence it also
+# carries the sprite-surface driver as its own bin
+# (crates/sprite-overlay/src/bin/sprite-surface.rs), built into the
+# same target directory and installed beside the broker (the install
+# layout is /opt/periscope/bin/sprite-surface). The broker meets it
+# only through the bridge + line-socket seam.
+members = [".", "crates/sprite-overlay"]
 
 [dependencies]
 # WS2 (D-113): framing moves to the official Rust MCP SDK, modern era

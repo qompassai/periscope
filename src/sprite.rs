@@ -4,16 +4,20 @@
 //! `sprite-surface-mcp-home-20261219/DETERMINATION.md`).
 //!
 //! The family is a seam, not a port. The terminal protocol lives in
-//! the sprite-surface driver, which ships in this repo as a sidecar
-//! binary (`src/bin/sprite-surface.rs`, installed beside the broker)
-//! and keeps its own CLI for hand use; the editor-side half is the
-//! driver's Neovim bridge, vendored at `lua/sprite_surface.lua` and
-//! loaded on demand by these tools' Lua chunks. It is never written
-//! into the user's config. Broker and bridge meet the driver only
-//! through the bridge's process + line-socket contract, so the
-//! family stays driver-agnostic behind that seam (the
-//! sprite-overlay ↔ sprite-surface convergence question is open and
-//! lands behind the same seam when it is ruled).
+//! the sprite-surface driver, which since the 2026-12-20 convergence
+//! (Owner ruling; hatch record
+//! `sprite-surface-periscope-fold-20261219/RECORD.md`) is a bin of
+//! the sprite-overlay crate folded into this repo's workspace
+//! (`crates/sprite-overlay/src/bin/sprite-surface.rs`, installed
+//! beside the broker), built on the crate's layout, travel, and
+//! detection core, and keeping its own CLI for hand use; the
+//! editor-side half is the driver's Neovim bridge, vendored at
+//! `lua/sprite_surface.lua` and loaded on demand by these tools' Lua
+//! chunks. It is never written into the user's config. Broker and
+//! bridge meet the driver only through the bridge's process +
+//! line-socket contract — the convergence swapped the driver behind
+//! that seam without moving the surface, exactly as the seam was
+//! designed to allow.
 //!
 //! Contract, stated in every tool's description and enforced in the
 //! chunks (see `lua.rs`): the family is attach-mode. In an editor

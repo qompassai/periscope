@@ -25,7 +25,7 @@
       }
     }
   },
-  "description": "MCP broker into your live Neovim/diver config: LSP, formatters, linters, DAP, MATE attention.",
+  "description": "MCP broker into your live Neovim/diver config: LSP, formatters, linters, DAP, MATE attention, sprite display.",
   "name": "ai.qompass/periscope",
   "packages": [
     {
@@ -34,7 +34,7 @@
       "transport": {
         "type": "stdio"
       },
-      "version": "0.2.0"
+      "version": "0.3.0"
     }
   ],
   "repository": {
@@ -42,6 +42,6 @@
     "url": "https://github.com/qompassai/periscope"
   },
   "title": "Periscope",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "websiteUrl": "https://qompass.ai/solutions/periscope/"
 }

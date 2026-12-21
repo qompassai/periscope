@@ -1,0 +1,12 @@
+[package]
+name = "sprite-overlay"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Layout/overlay core for animated terminal sprites: layout model, per-tick placement decisions, front-end backends, and a Ratatui character creator. Frozen spec in, deterministic operation stream out (D-1397)."
+
+[dependencies]
+ratatui = "0.29"
+crossterm = "0.28"
+signal-hook = "0.3"
+png = "0.18"

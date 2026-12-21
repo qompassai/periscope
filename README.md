@@ -51,9 +51,11 @@ fallback to a local board.
 
 Four `sprite_*` tools display sprites in the brokered editor's own
 terminal — joint attention made visual. The terminal protocol lives
-in the sprite-surface driver, which ships in this repo as a sidecar
-binary (`sprite-surface`, installed beside the broker) and keeps its
-own CLI for hand use; its Neovim bridge is vendored at
+in the sprite-surface driver, which since the 2026-12-20
+convergence is a bin of the sprite-overlay crate folded into this
+repo's workspace (`crates/sprite-overlay`, `sprite-surface`
+installed beside the broker), built on the crate's layout, travel,
+and detection core, and keeping its own CLI for hand use; its Neovim bridge is vendored at
 `lua/sprite_surface.lua` and loaded on demand as tool payload, never
 written into your config. `sprite_probe` and `sprite_state` are
 read-only; `sprite_show` and `sprite_stop` are execution-class (they
