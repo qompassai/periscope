@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "periscope": {
+      "command": "/opt/periscope/bin/periscope",
+      "args": [
+        "serve"
+      ]
+    }
+  }
+}
