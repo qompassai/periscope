@@ -62,7 +62,7 @@ const CHARACTER_MAX: u64 = 1_000_000;
 pub fn definitions() -> JsonValue {
     let path_property = json!({
         "type": "string",
-        "description": "Absolute path of the file to inspect. It is loaded into the brokered editor (without being displayed) if it is not open yet."
+        "description": "Absolute path of the file to inspect. Loaded into the brokered editor (not displayed) if not open yet."
     });
     let line_property = json!({
         "type": "integer", "minimum": 0,
@@ -70,16 +70,16 @@ pub fn definitions() -> JsonValue {
     });
     let character_property = json!({
         "type": "integer", "minimum": 0,
-        "description": "0-based character offset in UTF-16 code units (the LSP convention)."
+        "description": "0-based character offset in UTF-16 code units (LSP convention)."
     });
     let agent_id_property = json!({
         "type": "string",
-        "description": "The partner agent whose advertised focus to read or compare against."
+        "description": "Partner agent whose advertised focus to read or compare against."
     });
     json!([
         {
             "name": "attention_alignment",
-            "description": "Alignment between your published focus and a partner agent's focus, measured only inside one saliency snapshot frame (Jaccard overlap, shared targets, shared top). Refused across frames.",
+            "description": "Alignment between your published focus and a partner's, within one saliency snapshot frame only (Jaccard overlap, shared targets, shared top). Refused across frames.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "agent_id": agent_id_property },
@@ -88,7 +88,7 @@ pub fn definitions() -> JsonValue {
         },
         {
             "name": "attention_decide",
-            "description": "Coordination decision against a partner agent's focus: parallel (no contention), serialize (same top target — the named holder proceeds, you defer), or reject (stale frame or invalid focus — re-snapshot, never guess).",
+            "description": "Coordination decision against a partner's focus: parallel (no contention), serialize (same top target — holder proceeds, you defer), or reject (stale frame/invalid focus — re-snapshot, never guess).",
             "inputSchema": {
                 "type": "object",
                 "properties": { "agent_id": agent_id_property },
@@ -97,7 +97,7 @@ pub fn definitions() -> JsonValue {
         },
         {
             "name": "attention_focus",
-            "description": "Read a partner agent's currently advertised focus (ordered salient targets + the saliency snapshot hash it was computed from) from the coordination board.",
+            "description": "Read a partner's advertised focus (ordered salient targets + saliency snapshot hash) from the coordination board.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "agent_id": agent_id_property },
@@ -106,24 +106,24 @@ pub fn definitions() -> JsonValue {
         },
         {
             "name": "attention_publish",
-            "description": "Publish your attention focus to the coordination board. The focus document's agent_id must equal your client identity; sequences must strictly advance. Bounded: at most 8 targets.",
+            "description": "Publish your attention focus to the coordination board. focus.agent_id must equal your client identity; seq must strictly advance; at most 8 targets.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "focus": {
                     "type": "object",
-                    "description": "A focus document: {agent_id, snapshot_hash, seq, targets[]} — ordered salient targets, most salient first."
+                    "description": "Focus document {agent_id, snapshot_hash, seq, targets[]}: ordered salient targets, most salient first."
                 } },
                 "required": ["focus"], "additionalProperties": false
             }
         },
         {
             "name": "broker_status",
-            "description": "Report the broker mode (managed or attached), the editor version, its config root, and its working directory.",
+            "description": "Broker mode (managed/attached), editor version, config root, working directory.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "get_definition",
-            "description": "Definitions of the symbol at a position, from the editor's attached language servers, merged across clients.",
+            "description": "Definitions of the symbol at a position, merged across the editor's attached language servers.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "path": path_property, "line": line_property, "character": character_property },
@@ -132,7 +132,7 @@ pub fn definitions() -> JsonValue {
         },
         {
             "name": "get_diagnostics",
-            "description": "Diagnostics for one file from every source the editor aggregates (language servers and the linter pipeline), each entry naming its producing tool in `source`.",
+            "description": "Diagnostics for one file from all editor-aggregated sources (language servers, linter pipeline); each entry names its producing tool in `source`.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "path": path_property },
@@ -141,7 +141,7 @@ pub fn definitions() -> JsonValue {
         },
         {
             "name": "get_document_symbols",
-            "description": "The symbol outline of one file, flattened with container names, from the editor's attached language servers.",
+            "description": "Symbol outline of one file, flattened with container names, from the editor's attached language servers.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "path": path_property },
@@ -171,7 +171,7 @@ pub fn definitions() -> JsonValue {
         },
         {
             "name": "list_dap",
-            "description": "The debug setup the config ships: per-language dap modules, adapters registered with nvim-dap right now, and launch configurations by filetype.",
+            "description": "Debug setup from the config: per-language dap modules, adapters registered with nvim-dap now, launch configurations by filetype.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
@@ -186,23 +186,23 @@ pub fn definitions() -> JsonValue {
         },
         {
             "name": "list_servers",
-            "description": "Every language server the editor config defines, plus the clients active in the editor right now.",
+            "description": "Every language server the editor config defines, plus clients active in the editor now.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "run_format",
-            "description": "Format one file with the editor config's own formatter pipeline and return the result. The formatted text is applied to the brokered editor's buffer and returned in `text`; the file on disk is never written (`written` is always false). With no `formatters`, the filetype's configured pipeline runs (including the pipeline's LSP fallback unless `lsp` is 'never').",
+            "description": "Format one file with the editor config's formatter pipeline. Result applied to the brokered buffer and returned in `text`; the file on disk is never written (`written` always false). No `formatters`: the filetype's configured pipeline runs (incl. LSP fallback unless `lsp` is 'never').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": path_property,
                     "formatters": {
                         "type": "array", "items": { "type": "string" },
-                        "description": "Explicit formatter names to run, in order. Omit for the filetype's configured pipeline."
+                        "description": "Formatter names to run, in order. Omit for the configured pipeline."
                     },
                     "lsp": {
                         "type": "string", "enum": ["fallback", "never", "only"],
-                        "description": "The pipeline's LSP mode. 'only' cannot be combined with explicit `formatters`."
+                        "description": "Pipeline LSP mode. 'only' cannot combine with explicit `formatters`."
                     }
                 },
                 "required": ["path"], "additionalProperties": false
@@ -210,14 +210,14 @@ pub fn definitions() -> JsonValue {
         },
         {
             "name": "run_lint",
-            "description": "Lint one file with the editor config's own linter runner and return per-linter results: status, exit code, and the diagnostics each linter produced (every diagnostic names its linter in `source`). With no `linters`, the filetype's configured set runs. Nothing is written to disk.",
+            "description": "Lint one file with the editor config's linter runner; returns per-linter status, exit code and diagnostics (each names its linter in `source`). No `linters`: the filetype's configured set runs. Nothing written to disk.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": path_property,
                     "linters": {
                         "type": "array", "items": { "type": "string" },
-                        "description": "Explicit linter names to run. Omit for the filetype's configured set."
+                        "description": "Linter names to run. Omit for the configured set."
                     }
                 },
                 "required": ["path"], "additionalProperties": false
@@ -225,23 +225,23 @@ pub fn definitions() -> JsonValue {
         },
         {
             "name": "sprite_probe",
-            "description": "Read-only. Probe the brokered editor's terminal for kitty graphics capabilities — the support query, the e= feature queries, and the mode-2026 sync query — through the sprite bridge, and return the measured capability matrix (graphics, placeholders, cursor_policy, anim_load, anim_control, anim_compose, sync2026; `probed` is false when the probe could not run, and the matrix is then unmeasured rather than incapable). Attach-mode only: in an editor with no attached UI the sprite family refuses by name and writes zero bytes.",
+            "description": "Read-only. Probe the brokered editor's terminal for kitty graphics capabilities (support, e= features, mode-2026 sync) via the sprite bridge; returns the measured capability matrix (graphics, placeholders, cursor_policy, anim_load, anim_control, anim_compose, sync2026). `probed` false = unmeasured, not incapable. Attach-mode only: no attached UI → refuses by name, writes zero bytes.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         },
         {
             "name": "sprite_show",
-            "description": "Execution-class: loads the sprite bridge in the brokered editor and starts the sprite-surface driver sidecar on the named spec — a sprite-clip/2 document played on the bridge's float anchor, or a still PNG shown through vim.ui.img where the terminal supports it. Spawns a driver process and writes image placements to the editor's terminal. The synchronous refusals (already running, frontend, placeholder mode, unknown mode) answer by name from the call itself; the start is then scheduled and the call answers with the session state as of acceptance — read settlement (running, socket, driver job, and any asynchronous geometry refusal in the log tail) through sprite_state. Attach-mode only: refuses by name, writing zero bytes, when the editor has no attached UI.",
+            "description": "Execution-class: load the sprite bridge and start the sprite-surface driver on the spec — a sprite-clip/2 document on the bridge's float anchor, or a still PNG via vim.ui.img where supported. Spawns a driver; writes image placements to the editor's terminal. Synchronous refusals (already running, frontend, placeholder, unknown mode) answer by name; the start is then scheduled and this call returns session state as of acceptance — read settlement (running, socket, driver job, async geometry refusals in the log tail) via sprite_state. Attach-mode only: no attached UI → refuses by name, zero bytes written.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "spec": {
                         "type": "string",
-                        "description": "Absolute path of the spec to display: a sprite-clip/2 JSON document, or a PNG still. It must exist and be a regular file."
+                        "description": "Absolute path: sprite-clip/2 JSON document or PNG still. Must exist and be a regular file."
                     },
                     "mode": {
                         "type": "string", "enum": ["float", "placeholder"], "default": "float",
-                        "description": "Clip anchor mode. 'float' is the shipped mode. 'placeholder' is not implemented in this build and the bridge refuses it by name (the 2026-12-19 retest reversed the capability verdict; the mode itself is a separate commission). Stills take no mode."
+                        "description": "Clip anchor mode. 'float' is shipped; 'placeholder' is not implemented — the bridge refuses it by name. Stills take no mode."
                     }
                 },
                 "required": ["spec"], "additionalProperties": false
@@ -250,13 +250,13 @@ pub fn definitions() -> JsonValue {
         },
         {
             "name": "sprite_state",
-            "description": "Read-only. The sprite session's state in the brokered editor: whether the driver is running, its mode and socket, whether a still is displayed, and the tail of the driver log. Attach-mode only: refuses by name when the editor has no attached UI.",
+            "description": "Read-only. Sprite session state: driver running, mode, socket, still displayed, driver log tail. Attach-mode only: refuses by name with no attached UI.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         },
         {
             "name": "sprite_stop",
-            "description": "Execution-class: stop the sprite driver in the brokered editor and tear down the anchor float and any displayed still. Deletes are targeted to this session's own images only — never a delete-all sweep. Returns the settled session state. Attach-mode only: refuses by name when the editor has no attached UI.",
+            "description": "Execution-class: stop the sprite driver, tear down the anchor float and any displayed still. Deletes only this session's own images — never delete-all. Returns settled session state. Attach-mode only: refuses by name with no attached UI.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false }
         }

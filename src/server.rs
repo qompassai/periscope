@@ -328,4 +328,43 @@ mod tests {
             assert_eq!(served["description"], baseline["description"]);
         }
     }
+
+    #[test]
+    fn catalog_payload_stays_on_the_diet() {
+        // Token diet (2026-12-23): the default tools/list payload is
+        // budgeted at 2,500 tokens. Before the diet it measured
+        // 11,102 bytes / 2,619 tokens / 6,319 description chars;
+        // after, 9,919 bytes / 2,383 tokens / 5,136 description
+        // chars (instrument: cl100k_base over json.dumps(tools)).
+        // These caps pin the achieved dieted size so the payload
+        // cannot silently regrow toward the budget.
+        fn description_chars(value: &serde_json::Value) -> usize {
+            match value {
+                serde_json::Value::Object(map) => map
+                    .iter()
+                    .map(|(key, value)| {
+                        if key == "description" {
+                            value.as_str().map_or(0, str::len)
+                        } else {
+                            description_chars(value)
+                        }
+                    })
+                    .sum(),
+                serde_json::Value::Array(items) => items.iter().map(description_chars).sum(),
+                _ => 0,
+            }
+        }
+        let served = serde_json::json!(tool_definitions());
+        let payload = serde_json::to_string(&served).expect("serialize catalog");
+        assert!(
+            payload.len() <= 10_200,
+            "catalog payload {} bytes over the diet cap",
+            payload.len()
+        );
+        let chars = description_chars(&served);
+        assert!(
+            chars <= 5_300,
+            "catalog descriptions {chars} chars over the diet cap"
+        );
+    }
 }
