@@ -5,9 +5,9 @@
         "description": "This agent's interface is MCP over stdio, not A2A. The card is a capability manifest and discovery record, not an A2A endpoint declaration; no A2A endpoint exists for this agent. The params carry the invocation facts a client config generator needs to wire this server from the card alone.",
         "params": {
           "generatedFrom": {
-            "date": "2026-12-20",
-            "generator": "gunsmith 0.13.0",
-            "sourceCommit": "1f16d0b"
+            "date": "2026-12-23",
+            "generator": "gunsmith 0.15.0",
+            "sourceCommit": "2ae7498"
           },
           "implementation": "rmcp",
           "interface": "mcp",
@@ -54,7 +54,7 @@
   "defaultOutputModes": [
     "application/json"
   ],
-  "description": "MCP broker into your live Neovim/diver config: LSP, formatters, linters, DAP, MATE attention, sprite display. Periscope brokers to a real Neovim running the actual diver config (managed or attach mode), so clients query the same language servers, formatter registry, linter registry, and DAP module tree the editor uses \u2014 one configuration source of truth. This card is a discovery record and capability manifest for catalogues, registries, and client-config generators; Periscope does not expose an A2A endpoint.",
+  "description": "MCP broker into your live Neovim/diver config: LSP, formatters, linters, DAP, MATE attention, sprite display. Periscope brokers to a real Neovim running the actual diver config (managed or attach mode), so clients query the same language servers, formatter registry, linter registry, and DAP module tree the editor uses — one configuration source of truth. This card is a discovery record and capability manifest for catalogues, registries, and client-config generators; Periscope does not expose an A2A endpoint.",
   "documentationUrl": "https://github.com/qompassai/periscope",
   "name": "Periscope",
   "provider": {
@@ -79,7 +79,7 @@
       ]
     },
     {
-      "description": "Run the config's formatter and linter pipelines inside the brokered editor; formatting is applied to the buffer and returned as text \u2014 the file on disk is never written (run_format, run_lint).",
+      "description": "Run the config's formatter and linter pipelines inside the brokered editor; formatting is applied to the buffer and returned as text — the file on disk is never written (run_format, run_lint).",
       "id": "editor-pipelines",
       "name": "Editor pipelines",
       "tags": [
@@ -95,7 +95,7 @@
       ]
     },
     {
-      "description": "Sprite display in the brokered editor's own terminal: probe the terminal's kitty graphics capabilities, show a sprite-clip/2 document or a still PNG through the sprite-surface driver (a sprite-overlay crate bin since the 2026-12-20 convergence) and its vendored bridge, read the session state, and stop it (sprite_probe, sprite_show, sprite_state, sprite_stop). Attach-mode only: the family refuses by name where no UI is attached.",
+      "description": "Sprite display in the brokered editor's own terminal: probe the terminal's kitty graphics capabilities, show a sprite-clip/2 document or a still PNG through the sprite-surface driver (sprite_probe, sprite_show, sprite_state, sprite_stop).",
       "id": "sprite-display",
       "name": "Sprite display",
       "tags": [

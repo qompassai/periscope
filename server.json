@@ -19,9 +19,9 @@
         "agentCard": ".well-known/agent-card.json"
       },
       "ai.qompass/periscope/generated-from": {
-        "date": "2026-12-20",
-        "generator": "gunsmith 0.13.0",
-        "sourceCommit": "1f16d0b"
+        "date": "2026-12-23",
+        "generator": "gunsmith 0.15.0",
+        "sourceCommit": "2ae7498"
       }
     }
   },
@@ -34,7 +34,7 @@
       "transport": {
         "type": "stdio"
       },
-      "version": "0.3.1"
+      "version": "0.3.0"
     }
   ],
   "repository": {
