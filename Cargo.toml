@@ -24,7 +24,7 @@ path = "src/main.rs"
 # same target directory and installed beside the broker (the install
 # layout is /opt/periscope/bin/sprite-surface). The broker meets it
 # only through the bridge + line-socket seam.
-members = [".", "crates/sprite-overlay"]
+members = [".", "crates/sprite-overlay", "crates/periscope-tui"]
 
 [dependencies]
 # WS2 (D-113): framing moves to the official Rust MCP SDK, modern era
